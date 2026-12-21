@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import dataclass
 
@@ -80,6 +81,35 @@ def run_broken_variant(
         elapsed_ms=res.elapsed_ms,
         detail=detail,
     )
+
+
+def variant_diff(variant_file: str) -> list[str]:
+    """Return the changed +/- lines between sql/functions.sql and sql/broken/<variant_file>."""
+    sql_dir = db.locate_sql_dir()
+    broken_text = (sql_dir / "broken" / variant_file).read_text(encoding="utf-8").strip()
+    match = re.match(r"CREATE OR REPLACE FUNCTION\s+(\w+)\(", broken_text)
+    if match is None:
+        raise ValueError(f"{variant_file} missing CREATE OR REPLACE FUNCTION header")
+    fn_name = match.group(1)
+
+    functions_text = (sql_dir / "functions.sql").read_text(encoding="utf-8")
+    fn_pattern = re.compile(
+        rf"CREATE OR REPLACE FUNCTION\s+{re.escape(fn_name)}\(.*?^\$\$;\s*$",
+        re.DOTALL | re.MULTILINE,
+    )
+    fn_match = fn_pattern.search(functions_text)
+    if fn_match is None:
+        raise ValueError(f"{fn_name} not found in sql/functions.sql")
+
+    return [
+        line
+        for line in difflib.unified_diff(
+            fn_match.group(0).strip().splitlines(),
+            broken_text.splitlines(),
+            n=0,
+        )
+        if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+    ]
 
 
 def run_broken_variants(conninfo: str) -> list[BrokenVariantResult]:
