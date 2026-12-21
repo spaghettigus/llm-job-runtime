@@ -156,11 +156,15 @@ Each function runs inside one transaction and assumes `READ COMMITTED` isolation
 - Sets `v_charged = 0` when `job.state IN ('succeeded', 'failed')`, otherwise `NULL`.
 - Inserts into `usage (call_id, job_id, attempt, cost_micro, charged_micro)` with
   `ON CONFLICT (call_id) DO NOTHING`.
-- Returns `'recorded'` if inserted, `'duplicate'` if `call_id` already existed.
+- Returns `'recorded'` if inserted. If `call_id` already exists with identical `(job_id, attempt, cost_micro)`,
+  returns `'duplicate'`; if it exists with a different `job_id`, `attempt`, or `cost_micro`, raises an exception.
 
 ### `finish_job(p_job_id bigint, p_attempt integer, p_succeeded boolean, p_result jsonb DEFAULT NULL, p_failure text DEFAULT NULL, p_now timestamptz DEFAULT now()) RETURNS TABLE (status text, charged_micro bigint, absorbed_micro bigint)`
+- Checks `current_setting('transaction_isolation') = 'read committed'`; raises an exception under
+  any other isolation level.
+- Raises an exception if `p_succeeded IS NULL` or `p_now IS NULL`.
 - Locks `job` row `FOR UPDATE` (lock 3).
-- If the job does not exist, or `state <> 'running'`, or `attempt <> p_attempt`:
+- If the job does not exist, or `state <> 'running'`, or `attempt IS DISTINCT FROM p_attempt`:
   returns `('stale', 0, 0)` and changes nothing.
 - Locks `wallet` row `FOR UPDATE` (lock 4).
 - Computes:
@@ -188,10 +192,13 @@ Each function runs inside one transaction and assumes `READ COMMITTED` isolation
 - Returns `('ok', v_charge, v_total_cost - v_charge)`.
 
 ### `sweep_job(p_now timestamptz DEFAULT now()) RETURNS bigint`
+- Checks `current_setting('transaction_isolation') = 'read committed'`; raises an exception under
+  any other isolation level.
+- Raises an exception if `p_now IS NULL`.
 - Picks at most ONE expired job that is out of attempts:
   `state = 'running' AND attempt >= max_attempts AND lease_until <= p_now`,
-  ordered by `lease_until ASC, id ASC LIMIT 1`, using `FOR UPDATE SKIP LOCKED` (lock 3).
-- Re-checks `state = 'running' AND attempt >= max_attempts AND lease_until <= p_now` under the lock.
+  ordered by `lease_until ASC, id ASC LIMIT 1`, using `FOR UPDATE SKIP LOCKED` (lock 3), which
+  locks and re-checks both conditions atomically under `READ COMMITTED`.
 - If none found, returns `NULL`.
 - Locks `wallet` row `FOR UPDATE` (lock 4) and decreases `held_micro` by `job.hold_micro`.
 - Sets `usage.charged_micro = 0` on every `usage` row of that job where `charged_micro IS NULL`.

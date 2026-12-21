@@ -35,8 +35,9 @@ is wrong. The hammer therefore checks the total charged as well, because an inde
 ## Functions
 
 Each function is one transaction. All of them assume `READ COMMITTED`, under which a statement sees everything
-committed before it started. `admit_job` raises under any other level: with a snapshot taken before the lock, the
-count would miss the jobs it was waiting for.
+committed before it started. `admit_job`, `finish_job` and `sweep_job` raise under any other level: with a snapshot
+taken before the lock, `admit_job` would miss jobs it was waiting for and `finish_job` or `sweep_job` would miss
+usage rows committed while waiting for the job lock.
 
 **Lock order**, the same everywhere, so that no two functions can deadlock: member advisory lock, org row, job row,
 wallet row.
@@ -72,9 +73,10 @@ Locks the job row `FOR SHARE`, then inserts the call's cost. Repeating a `call_i
 even for a stale attempt, because the money was spent. If the job has already ended, the row arrives with
 `charged_micro = 0`.
 
-The lock is what makes the total right. Without it, `finish_job` can add up the usage while this row is written but
-not yet committed, and the call is never charged or absorbed. Several calls of one job can still record at once,
-because shared locks do not block each other.
+The lock is what makes settlement consistent. Without it, `record_usage` can read the job as still `running` while
+`finish_job` holds the job row, wait on the foreign-key check until `finish_job` commits, and then insert a row with
+`charged_micro = NULL` onto a terminal job, so the call is neither charged nor absorbed. Several calls of one job can
+still record at once, because shared locks do not block each other.
 
 ### `finish_job(job, attempt, succeeded, result)`
 

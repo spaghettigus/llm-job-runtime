@@ -173,10 +173,24 @@ state is NEVER a field on `call_attempt`.
 }
 ```
 
-## 7. Scripted Local Provider and Worker CLI
+## 7. Wire Contract, Scripted Local Provider, and Worker CLI
 
-- `ScriptedProvider` (`src/provider.ts`): an HTTP server (binding `127.0.0.1:0` by default) driven by
-  a queue or handler of scripted outcomes:
+### HTTP Wire Contract (`POST <providerUrl>/v1/generate`)
+
+- Request headers: `content-type: application/json`, plus `accept: text/event-stream` (streaming)
+  or `accept: application/json` (non-streaming).
+- Request body: `{"jobId": "<string>", "attempt": <int>, "callId": "<string>", "prompt": "<string>"}`.
+- Responses:
+  - `200` `text/event-stream`: SSE stream per §2.
+  - `200` `application/json`: `{"text": "<string>", "inputTokens": <int>, "outputTokens": <int>, "costMicro": <int>, "finishReason": "stop" | "length"}`.
+  - `429`: rate-limited, optional `Retry-After` header (integer seconds or HTTP-date).
+  - `5xx`: retryable `server_error`.
+  - Other `4xx`: non-retryable `client_error`.
+
+### Scripted Local Provider and Worker CLI
+
+- `ScriptedProvider` (`src/provider.ts`): an HTTP server (binding `127.0.0.1:0` by default) speaking
+  the wire contract above, driven by a queue or handler of scripted outcomes:
   - Normal streamed reply (configurable chunks, inter-chunk delay, tokens, cost).
   - Non-streamed JSON reply.
   - Stalled stream emitting periodic `: keep-alive` comments and never finishing.
@@ -184,14 +198,29 @@ state is NEVER a field on `call_attempt`.
   - HTTP 500/503 server error or mid-stream truncation.
   - Tracks total requests received and supports a callback/hook when a stream begins (so tests can
     send `SIGKILL` to a worker mid-stream).
-- `Worker` (`src/worker.ts`) and CLI entry point (`src/worker-cli.ts`):
+- `Worker` (`src/worker.ts`) and CLI entry point (`src/worker-cli.ts`, built to `dist/worker-cli.js`):
+  - CLI options:
+    - `--database-url <url>` (defaults to `DATABASE_URL`)
+    - `--provider-url <url>` (required)
+    - `--lease-ms <int>` (default `3000`)
+    - `--idle-timeout-ms <int>` (default `5000`)
+    - `--max-attempts-per-job <int>` (retry budget `maxAttempts`, default `4`)
+    - `--job-timeout-ms <int>` (optional per-job deadline)
+    - `--throttle-threshold <int>` (default `3`)
+    - `--error-threshold <int>` (default `3`)
+    - `--pacing-cooldown-ms <int>` (default `500`)
+    - `--refusing-cooldown-ms <int>` (default `1000`)
+    - `--base-backoff-ms <int>` (default `50`)
+    - `--max-backoff-ms <int>` (default `500`)
+    - `--poll-ms <int>` (default `25`)
+    - `--concurrency <int>` (concurrent jobs inside one worker process sharing the circuit breaker, default `1`)
+    - `--exit-when-idle` (exit 0 when `claimJob` returns `null` and no in-flight jobs remain)
+    - `--log <path>` (append JSONL records to file; defaults to stdout)
   - Loops claiming jobs via `RuntimeStore.claimJob(leaseMs)`.
-  - Runs a lease renewal timer (`leaseMs / 3`); if `renewLease` returns `stale`, aborts the active
-    gateway call immediately.
+  - Runs a lease renewal timer (`Math.max(10, Math.floor(leaseMs / 3))`); if `renewLease` returns
+    `stale`, aborts the active gateway call immediately.
   - Calls the model through `ModelGateway` with a per-job `RetryBudget` and shared `CircuitBreaker`.
-  - Records usage via `RuntimeStore.recordUsage` whenever an attempt incurs `costMicro > 0` (or
-    completes cleanly with `costMicro >= 0`), using a deterministic `callId` scoped to
-    `(jobId, attempt, callIndex)`.
+  - Records usage via `RuntimeStore.recordUsage` on every call attempt that returns a `costMicro`
+    (using deterministic `callId = job-${jobId}-a${attempt}-c${callIndex}`).
   - Finishes the job via `RuntimeStore.finishJob`.
-  - Emits JSONL telemetry to `--log <path>` (or stdout if omitted) and optionally signals readiness
-    or mid-stream state for subprocess tests.
+  - Exits cleanly on `SIGTERM`/`SIGINT` once in-flight cleanup finishes.
