@@ -1,0 +1,47 @@
+# One recipe per part of the repository, and `verify` for everything CI runs.
+# Set DATABASE_URL to use an existing PostgreSQL instance, or set PG_BIN (or put
+# PostgreSQL 16 on PATH) to let scripts/with-pg.sh start a disposable one.
+
+default: verify
+
+# Everything CI runs.
+verify: typescript python hammer broken
+
+# Pure virtual-clock gateway tests (no PostgreSQL needed).
+gateway:
+    cd typescript && pnpm install --frozen-lockfile --silent
+    cd typescript && pnpm exec vitest run test/gateway.test.ts
+
+# Format check, typecheck, build, and full TypeScript suite against PostgreSQL.
+typescript:
+    cd typescript && pnpm install --frozen-lockfile --silent
+    cd typescript && pnpm exec prettier --check .
+    cd typescript && pnpm exec tsc --noEmit
+    cd typescript && pnpm build
+    ./scripts/with-pg.sh sh -c 'cd typescript && pnpm test'
+
+# Format check, lint, strict types, Hypothesis model test, and hammer pytest suite.
+python:
+    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
+    cd python && uv sync --quiet
+    cd python && uv run ruff format --check .
+    cd python && uv run ruff check .
+    cd python && uv run mypy --strict src tests
+    ./scripts/with-pg.sh sh -c 'cd python && uv run pytest -q'
+
+# Run all eight concurrency and fault-injection scenarios (`just hammer 20` for 20 runs).
+hammer runs="1":
+    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
+    cd python && uv sync --quiet
+    ./scripts/with-pg.sh sh -c 'cd python && uv run python -m llm_job_hammer run --runs {{runs}}'
+
+# Install each broken SQL variant in turn and require the hammer to catch it.
+broken runs="1":
+    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
+    cd python && uv sync --quiet
+    ./scripts/with-pg.sh sh -c 'cd python && uv run python -m llm_job_hammer broken --runs {{runs}}'
+
+# Measure admission lock cost under 1, 4, 8 and 16 concurrent connections.
+bench total_ops="800":
+    cd python && uv sync --quiet
+    ./scripts/with-pg.sh sh -c 'cd python && uv run python -m llm_job_hammer bench --total-ops {{total_ops}}'
