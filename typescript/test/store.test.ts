@@ -4,11 +4,9 @@ import type { Pool, PoolClient } from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { RuntimeStore, applySchema, applySqlFile, createPool } from '../src/index.js';
 import type { FinishResult } from '../src/index.js';
+import { requireDatabaseUrl, resetDatabase } from './helpers.js';
 
-const databaseUrl = process.env['DATABASE_URL'];
-if (databaseUrl === undefined || databaseUrl === '') {
-  throw new Error('DATABASE_URL is required; run via scripts/with-pg.sh or set it explicitly');
-}
+const databaseUrl = requireDatabaseUrl();
 
 const SQL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../sql');
 const BROKEN_FILES = [
@@ -26,12 +24,6 @@ const at = (ms: number): Date => new Date(T0.getTime() + ms);
 let pool: Pool;
 let store: RuntimeStore;
 let skipInvariantCheck = false;
-
-async function resetDatabase(): Promise<void> {
-  await pool.query(
-    'TRUNCATE ledger_entry, usage, job, wallet, member, org RESTART IDENTITY CASCADE',
-  );
-}
 
 async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
@@ -126,7 +118,7 @@ async function lateFinisherScenario(): Promise<{ jobId: bigint; late: FinishResu
 }
 
 beforeAll(async () => {
-  pool = createPool(databaseUrl as string, { max: 20 });
+  pool = createPool(databaseUrl, { max: 20 });
   store = new RuntimeStore(pool);
   await applySchema(pool, SQL_DIR);
 });
@@ -137,7 +129,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   skipInvariantCheck = false;
-  await resetDatabase();
+  await resetDatabase(pool);
 });
 
 afterEach(async () => {
@@ -944,7 +936,7 @@ describe('checkInvariants', () => {
     const names = (await store.checkInvariants(SQL_DIR)).map((v) => v.invariant);
     expect(names).toContain('wallet_balance_ledger_mismatch');
     expect(names).toContain('wallet_held_jobs_mismatch');
-    await resetDatabase();
+    await resetDatabase(pool);
     expect(await store.checkInvariants(SQL_DIR)).toEqual([]);
   });
 
@@ -959,7 +951,7 @@ describe('checkInvariants', () => {
       expect(violations.some((v) => v.detail.includes(`job_id=${jobId}`))).toBe(true);
     } finally {
       await applySqlFile(pool, path.join(SQL_DIR, 'functions.sql'));
-      await resetDatabase();
+      await resetDatabase(pool);
     }
     expect(await store.checkInvariants(SQL_DIR)).toEqual([]);
   });

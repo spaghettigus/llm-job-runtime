@@ -3,8 +3,9 @@ import type { BreakerOutcome } from './breaker.js';
 import { parseRetryAfterMs } from './budget.js';
 import type { RetryBudget } from './budget.js';
 import type { Clock, TimerHandle } from './clock.js';
-import { iterateBytes, parseCostMicro, parseSseStream } from './sse.js';
+import { iterateBytes, parseJsonReply, parseSseStream } from './sse.js';
 import type { ByteSource, ModelResponse } from './sse.js';
+export { parseJsonReply } from './sse.js';
 import { emitRecord } from './telemetry.js';
 import type { CallAttemptRecord, CallOutcome, RecordSink } from './telemetry.js';
 
@@ -139,55 +140,6 @@ function breakerOutcome(outcome: CallOutcome): BreakerOutcome {
 
 function failed(outcome: CallOutcome, message: string, retryAfterMs?: number): Exchange {
   return { outcome, response: undefined, retryAfterMs, message };
-}
-
-/** Parses a non-streamed reply body. Integers in `costMicro` stay exact beyond 2^53. */
-export function parseJsonReply(text: string): ModelResponse {
-  const parsed: unknown = JSON.parse(
-    text,
-    function (
-      key: string,
-      value: unknown,
-      context?: {
-        source?: string;
-      },
-    ) {
-      if (
-        key === 'costMicro' &&
-        typeof value === 'number' &&
-        context?.source !== undefined &&
-        /^\d+$/.test(context.source)
-      ) {
-        return BigInt(context.source);
-      }
-      return value;
-    },
-  );
-  if (typeof parsed !== 'object' || parsed === null) {
-    throw new Error('reply is not a JSON object');
-  }
-  const body = parsed as Record<string, unknown>;
-  const count = (field: string): number => {
-    const value = body[field];
-    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
-      throw new Error(`${field} must be a non-negative integer`);
-    }
-    return value;
-  };
-  const finishReason = body['finishReason'];
-  if (typeof body['text'] !== 'string') {
-    throw new Error('text must be a string');
-  }
-  if (finishReason !== 'stop' && finishReason !== 'length') {
-    throw new Error('finishReason must be "stop" or "length"');
-  }
-  return {
-    text: body['text'],
-    inputTokens: count('inputTokens'),
-    outputTokens: count('outputTokens'),
-    costMicro: parseCostMicro(body['costMicro']),
-    finishReason,
-  };
 }
 
 async function readText(body: ByteSource): Promise<string> {

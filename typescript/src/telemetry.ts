@@ -110,7 +110,7 @@ export class MemorySink implements RecordSink {
 export class JsonlFileSink implements RecordSink {
   private fd: number | null;
 
-  constructor(readonly filePath: string) {
+  constructor(filePath: string) {
     mkdirSync(path.dirname(filePath), { recursive: true });
     this.fd = openSync(filePath, 'a');
   }

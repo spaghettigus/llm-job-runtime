@@ -3,9 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "TypeScript store for the llm-job-runtime ledger and dispatch functions",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "description": "TypeScript runtime, streaming model gateway, and worker for llm-job-runtime",
   "engines": {
     "node": ">=22"
   },
@@ -20,10 +18,10 @@
     "pg": "^8.13.0"
   },
   "devDependencies": {
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.12",
     "@types/pg": "^8.11.0",
-    "prettier": "^3.3.0",
-    "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2",
+    "vitest": "^5.1.2"
   }
 }

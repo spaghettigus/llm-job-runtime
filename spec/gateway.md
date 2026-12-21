@@ -46,7 +46,9 @@ chunks and `\r\n` or `\n` line endings):
   this counts as meaningful content: it resets the idle deadline and, if first, records `ttfcMs`.
 - `event: usage`, data `{"inputTokens": <int>, "outputTokens": <int>, "costMicro": <int|string>}`:
   records token counts and cost (parsed as `bigint`).
-- `event: done`, data `{"finishReason": "stop" | "length"}`: ends the stream normally.
+- `event: done`, data `{"finishReason": "stop" | "length"}`: ends the stream normally if `event: usage`
+  already arrived; `event: done` before `event: usage` fails as a retryable `protocol_error` (`server_error`)
+  so unbilled streams cannot silently succeed with zero cost.
 - `event: error`, data `{"code": "<string>", "message": "<string>", "retryable": <bool>}`:
   ends the stream with a provider error (`server_error` if retryable, `client_error` if not).
 - EOF before `event: done`: ends the stream with retryable error class `stream_truncated`.
@@ -198,29 +200,15 @@ state is NEVER a field on `call_attempt`.
   - HTTP 500/503 server error or mid-stream truncation.
   - Tracks total requests received and supports a callback/hook when a stream begins (so tests can
     send `SIGKILL` to a worker mid-stream).
-- `Worker` (`src/worker.ts`) and CLI entry point (`src/worker-cli.ts`, built to `dist/worker-cli.js`):
-  - CLI options:
-    - `--database-url <url>` (defaults to `DATABASE_URL`)
-    - `--provider-url <url>` (required)
-    - `--lease-ms <int>` (default `3000`)
-    - `--idle-timeout-ms <int>` (default `5000`)
-    - `--max-attempts-per-job <int>` (retry budget `maxAttempts`, default `4`)
-    - `--job-timeout-ms <int>` (optional per-job deadline)
-    - `--throttle-threshold <int>` (default `3`)
-    - `--error-threshold <int>` (default `3`)
-    - `--pacing-cooldown-ms <int>` (default `500`)
-    - `--refusing-cooldown-ms <int>` (default `1000`)
-    - `--base-backoff-ms <int>` (default `50`)
-    - `--max-backoff-ms <int>` (default `500`)
-    - `--poll-ms <int>` (default `25`)
-    - `--concurrency <int>` (concurrent jobs inside one worker process sharing the circuit breaker, default `1`)
-    - `--exit-when-idle` (exit 0 when `claimJob` returns `null` and no in-flight jobs remain)
-    - `--log <path>` (append JSONL records to file; defaults to stdout)
-  - Loops claiming jobs via `RuntimeStore.claimJob(leaseMs)`.
+- `Worker` (`src/worker.ts`) and CLI entry point (`src/worker-cli.ts`, built to `dist/worker-cli.js`;
+  run `node typescript/dist/worker-cli.js --help` for the full flag list):
+  - Loops claiming jobs via `RuntimeStore.claimJob(leaseMs)`. A database error while claiming is
+    reported via `onError` and retried on the next poll—never treated as an empty queue under
+    `--exit-when-idle`.
   - Runs a lease renewal timer (`Math.max(10, Math.floor(leaseMs / 3))`); if `renewLease` returns
     `stale`, aborts the active gateway call immediately.
-  - Calls the model through `ModelGateway` with a per-job `RetryBudget` and shared `CircuitBreaker`.
-  - Records usage via `RuntimeStore.recordUsage` on every call attempt that returns a `costMicro`
-    (using deterministic `callId = job-${jobId}-a${attempt}-c${callIndex}`).
-  - Finishes the job via `RuntimeStore.finishJob`.
-  - Exits cleanly on `SIGTERM`/`SIGINT` once in-flight cleanup finishes.
+  - Calls the model through `ModelGateway` with one `RetryBudget` per job and one shared `CircuitBreaker`.
+  - Records usage via `RuntimeStore.recordUsage` for each completed call response (using
+    `callId = job-${jobId}-a${attempt}-c${callIndex}`), even if the lease expired meanwhile, then
+    finishes the job via `RuntimeStore.finishJob`.
+  - First `SIGTERM`/`SIGINT` stops claiming and drains in-flight jobs; a second signal aborts them.

@@ -30,8 +30,6 @@ export interface StreamReply extends UsageSpec {
   chunks?: string[];
   /** Real milliseconds before each piece. */
   chunkDelayMs?: number;
-  /** Real milliseconds before the first byte of the response. */
-  initialDelayMs?: number;
   /** `: keep-alive` comments sent before the first content piece. */
   leadingKeepAlives?: number;
   lineEnding?: '\n' | '\r\n';
@@ -49,7 +47,6 @@ export interface StallReply {
   kind: 'stall';
   chunks?: string[];
   keepAliveEveryMs?: number;
-  keepAliveStyle?: 'comment' | 'ping';
 }
 
 /** An HTTP error status, such as 429 with `Retry-After`, 500 or 400. */
@@ -85,12 +82,6 @@ export type ScriptedReply =
 
 export type ReplyHandler = (request: ProviderRequest) => ScriptedReply | Promise<ScriptedReply>;
 
-export interface ScriptedProviderOptions {
-  host?: string;
-  /** Defaults to 0, which picks a free port. */
-  port?: number;
-}
-
 const DEFAULT_CHUNKS = ['Hello', ', world'];
 
 /**
@@ -114,12 +105,12 @@ export class ScriptedProvider {
     });
   }
 
-  static async start(options: ScriptedProviderOptions = {}): Promise<ScriptedProvider> {
+  static async start(): Promise<ScriptedProvider> {
     const server = createServer();
     const provider = new ScriptedProvider(server);
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(options.port ?? 0, options.host ?? '127.0.0.1', () => {
+      server.listen(0, '127.0.0.1', () => {
         server.off('error', reject);
         resolve();
       });
@@ -158,14 +149,6 @@ export class ScriptedProvider {
   onStreamStart(hook: (request: ProviderRequest) => void): this {
     this.streamStartHooks.push(hook);
     return this;
-  }
-
-  reset(): void {
-    this.requests.length = 0;
-    this.queue.length = 0;
-    this.handler = undefined;
-    this.streamStartHooks = [];
-    this.abortedResponses = 0;
   }
 
   async close(): Promise<void> {
@@ -283,9 +266,6 @@ export class ScriptedProvider {
       }
       case 'stream': {
         const eol = reply.lineEnding ?? '\n';
-        if (!(await wait(reply.initialDelayMs ?? 0))) {
-          return;
-        }
         openStream();
         for (let i = 0; i < (reply.leadingKeepAlives ?? 0); i += 1) {
           res.write(`: keep-alive${eol}${eol}`);
@@ -312,10 +292,8 @@ export class ScriptedProvider {
         for (const text of reply.chunks ?? []) {
           res.write(delta('\n', text));
         }
-        const pingFrame =
-          reply.keepAliveStyle === 'ping' ? 'event: ping\ndata: {}\n\n' : ': keep-alive\n\n';
         while (await wait(reply.keepAliveEveryMs ?? 100)) {
-          res.write(pingFrame);
+          res.write(': keep-alive\n\n');
         }
         return;
       }

@@ -15,23 +15,26 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+x-postgres: &postgres
+  image: postgres:16-alpine
+  env:
+    POSTGRES_USER: postgres
+    POSTGRES_PASSWORD: postgres
+    POSTGRES_DB: llm_job_runtime
+  ports:
+    - 5432:5432
+  options: >-
+    --health-cmd "pg_isready -U postgres"
+    --health-interval 5s
+    --health-timeout 5s
+    --health-retries 10
+
 jobs:
   typescript:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: llm_job_runtime
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+      postgres: *postgres
     env:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/llm_job_runtime
     steps:
@@ -43,20 +46,9 @@ jobs:
 
   python:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: llm_job_runtime
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
+      postgres: *postgres
     env:
       DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/llm_job_runtime
     steps:
@@ -72,6 +64,7 @@ jobs:
     if: always()
     needs: [typescript, python]
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1

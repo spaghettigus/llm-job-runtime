@@ -98,8 +98,8 @@ export class Worker {
     this.leaseMs = options.leaseMs ?? 3000;
     this.maxAttemptsPerJob = options.maxAttemptsPerJob ?? 4;
     this.jobTimeoutMs = options.jobTimeoutMs;
-    this.baseBackoffMs = options.baseBackoffMs ?? 50;
-    this.maxBackoffMs = options.maxBackoffMs ?? 500;
+    this.baseBackoffMs = options.baseBackoffMs;
+    this.maxBackoffMs = options.maxBackoffMs;
     this.jitter = options.jitter;
     this.pollMs = options.pollMs ?? 25;
     this.concurrency = options.concurrency ?? 1;
@@ -145,14 +145,25 @@ export class Worker {
   private async loop(): Promise<void> {
     while (!this.stopping) {
       let job: ClaimedJob | null = null;
+      let claimFailed = false;
       try {
         job = await this.store.claimJob(this.leaseMs);
       } catch (error) {
+        claimFailed = true;
         this.onError(error, 'claimJob');
       }
       if (job !== null) {
         this.counts.claimed += 1;
         await this.processJob(job);
+        continue;
+      }
+      if (claimFailed) {
+        // A database error is not an empty queue: keep polling until stopped or recovered.
+        try {
+          await this.clock.sleep(this.pollMs, this.stopController.signal);
+        } catch {
+          // Stopped while waiting.
+        }
         continue;
       }
       await this.sweep();

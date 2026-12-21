@@ -60,7 +60,6 @@ interface VirtualTimer {
   id: number;
   at: number;
   fn: () => void;
-  cancelled: boolean;
 }
 
 /**
@@ -83,7 +82,7 @@ export class VirtualClock implements Clock {
 
   /** Number of timers that have not fired and were not cancelled. */
   get pendingTimers(): number {
-    return this.timers.filter((timer) => !timer.cancelled).length;
+    return this.timers.length;
   }
 
   setTimeout(fn: () => void, ms: number): TimerHandle {
@@ -91,13 +90,11 @@ export class VirtualClock implements Clock {
       id: this.nextId,
       at: this.current + Math.max(0, ms),
       fn,
-      cancelled: false,
     };
     this.nextId += 1;
     this.timers.push(timer);
     return {
       cancel: () => {
-        timer.cancelled = true;
         this.timers = this.timers.filter((other) => other !== timer);
       },
     };
@@ -139,7 +136,7 @@ export class VirtualClock implements Clock {
   private nextDue(targetMs: number): VirtualTimer | undefined {
     let best: VirtualTimer | undefined;
     for (const timer of this.timers) {
-      if (timer.cancelled || timer.at > targetMs) {
+      if (timer.at > targetMs) {
         continue;
       }
       if (

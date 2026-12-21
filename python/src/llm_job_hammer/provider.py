@@ -24,8 +24,6 @@ class StreamResponse:
     input_tokens: int = 10
     output_tokens: int = 5
     cost_micro: int = 100
-    finish_reason: str = "stop"
-    keep_alive_before_first: bool = False
     on_first_chunk: threading.Event | None = None
     hold_after_first_chunk: threading.Event | None = None
     hold_timeout_s: float = 10.0
@@ -50,15 +48,10 @@ class _ProviderHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(
-        self,
-        server_address: tuple[str, int],
-        handler_fn: RequestHandlerFn,
-    ) -> None:
+    def __init__(self, server_address: tuple[str, int], handler_fn: RequestHandlerFn) -> None:
         self.handler_fn = handler_fn
         self.lock = threading.Lock()
         self.request_count = 0
-        self.requests: list[ProviderRequest] = []
         super().__init__(server_address, _ProviderRequestHandler)
 
 
@@ -92,7 +85,6 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.request_count += 1
             seq = self.server.request_count
-            self.server.requests.append(req)
 
         action = self.server.handler_fn(req, seq)
 
@@ -115,10 +107,6 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
 
-            if action.keep_alive_before_first:
-                self.wfile.write(b": keep-alive\n\n")
-                self.wfile.flush()
-
             for idx, chunk in enumerate(action.chunks):
                 self.wfile.write(_format_sse("content_delta", {"text": chunk}))
                 self.wfile.flush()
@@ -138,9 +126,9 @@ class _ProviderRequestHandler(BaseHTTPRequestHandler):
                     },
                 )
             )
-            self.wfile.write(_format_sse("done", {"finishReason": action.finish_reason}))
+            self.wfile.write(_format_sse("done", {"finishReason": "stop"}))
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, OSError):
+        except OSError:
             # Expected when a worker is SIGKILLed mid-stream.
             return
 
@@ -160,20 +148,6 @@ class LocalProvider:
         host, port = self._server.server_address[:2]
         host_str = host.decode("ascii") if isinstance(host, bytes) else str(host)
         return f"http://{host_str}:{port}"
-
-    @property
-    def request_count(self) -> int:
-        if self._server is None:
-            return 0
-        with self._server.lock:
-            return self._server.request_count
-
-    @property
-    def requests(self) -> list[ProviderRequest]:
-        if self._server is None:
-            return []
-        with self._server.lock:
-            return list(self._server.requests)
 
     def start(self) -> LocalProvider:
         self._server = _ProviderHTTPServer(("127.0.0.1", 0), self.handler_fn)

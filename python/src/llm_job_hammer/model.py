@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from llm_job_hammer.db import ClaimedJobRow
+
 
 @dataclass
 class MemberState:
@@ -51,17 +53,6 @@ class LedgerEntryState:
     job_id: int | None
     kind: str
     amount_micro: int
-
-
-@dataclass(frozen=True)
-class ClaimedJobModel:
-    job_id: int
-    member_id: str
-    org_id: str | None
-    hold_micro: int
-    attempt: int
-    max_attempts: int
-    lease_until: datetime
 
 
 class ReferenceModel:
@@ -168,7 +159,7 @@ class ReferenceModel:
         )
         return ("admitted", job_id)
 
-    def claim_job(self, lease: timedelta, now: datetime | None = None) -> ClaimedJobModel | None:
+    def claim_job(self, lease: timedelta, now: datetime | None = None) -> ClaimedJobRow | None:
         if lease <= timedelta(0):
             raise ValueError("lease must be > 0")
         t = self.now if now is None else now
@@ -188,7 +179,7 @@ class ReferenceModel:
         job.state = "running"
         job.attempt += 1
         job.lease_until = t + lease
-        return ClaimedJobModel(
+        return ClaimedJobRow(
             job_id=job.id,
             member_id=job.member_id,
             org_id=job.org_id,
@@ -330,6 +321,3 @@ class ReferenceModel:
         job.result = None
         job.finished_at = t
         return job.id
-
-    def ledger_sum(self, member_id: str) -> int:
-        return sum(e.amount_micro for e in self.ledger if e.member_id == member_id)

@@ -76,11 +76,6 @@ export class RetryBudget {
     return Math.max(0, this.maxAttempts - this.used);
   }
 
-  /** Consecutive failed attempts since the last success. Drives the exponential backoff. */
-  get consecutiveFailures(): number {
-    return this.failures;
-  }
-
   deadlinePassed(): boolean {
     return this.jobDeadlineMs !== undefined && this.clock.now() >= this.jobDeadlineMs;
   }

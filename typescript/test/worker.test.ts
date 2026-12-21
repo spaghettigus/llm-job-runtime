@@ -1,5 +1,4 @@
-import { spawn } from 'node:child_process';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,16 +18,14 @@ import {
   createPool,
 } from '../src/index.js';
 import type { WorkerOptions, WorkerStats } from '../src/index.js';
+import { requireDatabaseUrl, resetDatabase } from './helpers.js';
 
 /**
  * End-to-end: a real `Worker` against a real PostgreSQL database and a `ScriptedProvider` on a local
  * port. These run on real time, so durations are kept short.
  */
 
-const databaseUrl = process.env['DATABASE_URL'];
-if (databaseUrl === undefined || databaseUrl === '') {
-  throw new Error('DATABASE_URL is required; run via scripts/with-pg.sh or set it explicitly');
-}
+const databaseUrl = requireDatabaseUrl();
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CLI = path.join(ROOT, 'dist', 'worker-cli.js');
@@ -52,11 +49,7 @@ function ensureBuilt(): void {
     // Not built yet.
   }
   if (built < newest(path.join(ROOT, 'src'))) {
-    execFileSync(
-      process.execPath,
-      [path.join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', 'tsconfig.build.json'],
-      { cwd: ROOT, stdio: 'inherit' },
-    );
+    execFileSync('pnpm', ['build'], { cwd: ROOT, stdio: 'inherit' });
   }
 }
 
@@ -72,9 +65,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  await pool.query(
-    'TRUNCATE ledger_entry, usage, job, wallet, member, org RESTART IDENTITY CASCADE',
-  );
+  await resetDatabase(pool);
   provider = await ScriptedProvider.start();
   errors = [];
 });
@@ -364,6 +355,33 @@ describe('Worker', () => {
     for (const id of ids) {
       expect((await store.getJob(id))?.state).toBe('succeeded');
     }
+  });
+
+  it('does not treat a claimJob database error as idle under exitWhenIdle', async () => {
+    const [jobId] = await seed(1);
+    let failOnce = true;
+    const realClaim = store.claimJob.bind(store);
+    const flakyStore = Object.create(store) as RuntimeStore;
+    flakyStore.claimJob = async (leaseMs, now) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('transient db outage');
+      }
+      return realClaim(leaseMs, now);
+    };
+    const recorded: unknown[] = [];
+    const { worker } = build({
+      store: flakyStore,
+      exitWhenIdle: true,
+      pollMs: 10,
+      onError: (err) => recorded.push(err),
+    });
+
+    const stats = await worker.run();
+
+    expect(recorded).toHaveLength(1);
+    expect(stats).toMatchObject({ claimed: 1, succeeded: 1 });
+    expect((await store.getJob(jobId as bigint))?.state).toBe('succeeded');
   });
 });
 
