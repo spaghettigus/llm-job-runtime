@@ -284,8 +284,8 @@ export class RuntimeStore {
     const rows = await this.run('SELECT sweep_job(COALESCE($1::timestamptz, now())) AS job_id', [
       now ?? null,
     ]);
-    const value: unknown = only(rows)['job_id'];
-    return value === null ? null : big(only(rows), 'job_id');
+    const row = only(rows);
+    return row['job_id'] === null ? null : big(row, 'job_id');
   }
 
   /** Runs `sql/invariants.sql`. An empty array means every invariant holds. */

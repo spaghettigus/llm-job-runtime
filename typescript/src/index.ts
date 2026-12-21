@@ -12,10 +12,10 @@ export type {
   WalletSnapshot,
 } from './types.js';
 
-export { RealClock, VirtualClock, abortError } from './clock.js';
+export { RealClock, VirtualClock } from './clock.js';
 export type { Clock, TimerHandle } from './clock.js';
 
-export { iterateBytes, parseCostMicro, parseSseStream } from './sse.js';
+export { iterateBytes, parseCostMicro, parseJsonReply, parseSseStream } from './sse.js';
 export type {
   ByteSource,
   ModelResponse,
@@ -55,7 +55,7 @@ export type {
   TelemetryRecord,
 } from './telemetry.js';
 
-export { FetchTransport, ModelGateway, parseJsonReply } from './gateway.js';
+export { FetchTransport, ModelGateway } from './gateway.js';
 export type {
   CallFailureOutcome,
   GatewayCall,
@@ -72,7 +72,6 @@ export type {
   JsonReply,
   ProviderRequest,
   ReplyHandler,
-  ScriptedProviderOptions,
   ScriptedReply,
   StallReply,
   StatusReply,

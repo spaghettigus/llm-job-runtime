@@ -20,7 +20,6 @@ export interface CircuitBreakerOptions {
   refusingCooldownMs?: number | undefined;
   /** Receives a `breaker_transition` line for every state change. */
   sink?: RecordSink | undefined;
-  onTransition?: ((record: BreakerTransitionRecord) => void) | undefined;
 }
 
 /** Permission to make one provider attempt. Report its outcome exactly once with `release`. */
@@ -75,7 +74,6 @@ export class CircuitBreaker {
   private readonly pacingCooldownMs: number;
   private readonly refusingCooldownMs: number;
   private readonly sink: RecordSink | undefined;
-  private readonly onTransition: ((record: BreakerTransitionRecord) => void) | undefined;
 
   private current: BreakerState = 'closed';
   private openUntil = 0;
@@ -92,7 +90,6 @@ export class CircuitBreaker {
     this.pacingCooldownMs = options.pacingCooldownMs ?? 500;
     this.refusingCooldownMs = options.refusingCooldownMs ?? 1000;
     this.sink = options.sink;
-    this.onTransition = options.onTransition;
   }
 
   get state(): BreakerState {
@@ -250,7 +247,6 @@ export class CircuitBreaker {
     if (this.sink !== undefined) {
       emitRecord(this.sink, record);
     }
-    this.onTransition?.(record);
     this.wakeWaiters();
   }
 

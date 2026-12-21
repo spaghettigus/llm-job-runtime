@@ -1,11 +1,15 @@
-# One recipe per part of the repository, and `verify` for everything CI runs.
+# One recipe per part of the repository, and `verify` for the full local gate.
 # Set DATABASE_URL to use an existing PostgreSQL instance, or set PG_BIN (or put
 # PostgreSQL 16 on PATH) to let scripts/with-pg.sh start a disposable one.
 
 default: verify
 
-# Everything CI runs.
-verify: typescript python hammer broken
+# Full local check: TypeScript suite plus Python suite (which includes all 8 hammer scenarios,
+# all 6 broken variants, and the Hypothesis model test). CI also runs `hammer 5` and `broken 5`.
+verify: typescript python
+
+_build-ts:
+    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
 
 # Pure virtual-clock gateway tests (no PostgreSQL needed).
 gateway:
@@ -20,9 +24,8 @@ typescript:
     cd typescript && pnpm build
     ./scripts/with-pg.sh sh -c 'cd typescript && pnpm test'
 
-# Format check, lint, strict types, Hypothesis model test, and hammer pytest suite.
-python:
-    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
+# Format check, lint, strict types, Hypothesis model test, and hammer/broken pytest suite.
+python: _build-ts
     cd python && uv sync --quiet
     cd python && uv run ruff format --check .
     cd python && uv run ruff check .
@@ -30,14 +33,12 @@ python:
     ./scripts/with-pg.sh sh -c 'cd python && uv run pytest -q'
 
 # Run all eight concurrency and fault-injection scenarios (`just hammer 20` for 20 runs).
-hammer runs="1":
-    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
+hammer runs="1": _build-ts
     cd python && uv sync --quiet
     ./scripts/with-pg.sh sh -c 'cd python && uv run python -m llm_job_hammer run --runs {{runs}}'
 
 # Install each broken SQL variant in turn and require the hammer to catch it.
-broken runs="1":
-    cd typescript && pnpm install --frozen-lockfile --silent && pnpm build
+broken runs="1": _build-ts
     cd python && uv sync --quiet
     ./scripts/with-pg.sh sh -c 'cd python && uv run python -m llm_job_hammer broken --runs {{runs}}'
 

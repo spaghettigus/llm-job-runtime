@@ -67,17 +67,7 @@ class LedgerStateMachine(RuleBasedStateMachine):
         lease = timedelta(seconds=lease_s)
         pg_res = db.claim_job(self.conn, lease, now=self.model.now)
         m_res = self.model.claim_job(lease, now=self.model.now)
-        if m_res is None:
-            assert pg_res is None
-        else:
-            assert pg_res is not None
-            assert pg_res.job_id == m_res.job_id
-            assert pg_res.member_id == m_res.member_id
-            assert pg_res.org_id == m_res.org_id
-            assert pg_res.hold_micro == m_res.hold_micro
-            assert pg_res.attempt == m_res.attempt
-            assert pg_res.max_attempts == m_res.max_attempts
-            assert pg_res.lease_until == m_res.lease_until
+        assert pg_res == m_res
 
     @precondition(lambda self: len(self.model.jobs) > 0)
     @rule(

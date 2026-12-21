@@ -8,6 +8,9 @@ updates:
     directory: /typescript
     schedule:
       interval: weekly
+    groups:
+      dev-dependencies:
+        dependency-type: development
   - package-ecosystem: uv
     directory: /python
     schedule:

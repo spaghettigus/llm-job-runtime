@@ -10,9 +10,6 @@ __pycache__/
 typescript/node_modules/
 typescript/dist/
 
-# Local PostgreSQL data and logs
-.pgdata/
-
 # Editors and OS
 .DS_Store
 .idea/

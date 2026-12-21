@@ -9,7 +9,7 @@ Each release has a short note in [`docs/notes/`](docs/notes/) on what was learne
   broken-on-purpose SQL variants (`sql/broken/`).
 - TypeScript `RuntimeStore` (`bigint` micro-dollar parsing), SSE stream reassembly, idle deadline that ignores
   keep-alive pings, per-job `RetryBudget`, two-mode `CircuitBreaker` (`open_pacing` and `open_refusing`), JSONL
-  telemetry, `ScriptedProvider` HTTP server, and `worker-cli.js` (153 tests).
+  telemetry, `ScriptedProvider` HTTP server, and `worker-cli.js`.
 - Python concurrency hammer (`cap_race`, `last_dollar`, `late_usage`, `worker_killed`, `late_finisher`,
   `sweep_race`, `double_delivery`, `throttle_storm`), broken-variant gate with per-variant failure signatures,
   Hypothesis stateful model test against an in-memory reference model, and admission lock contention benchmark.

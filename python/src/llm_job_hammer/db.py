@@ -25,11 +25,10 @@ class ClaimedJobRow:
 
 def locate_repo_root() -> Path:
     """Locate the repository root containing sql/schema.sql."""
-    candidates = [Path(__file__).resolve(), Path.cwd().resolve()]
-    for start in candidates:
-        for parent in (start, *start.parents):
-            if (parent / "sql" / "schema.sql").is_file():
-                return parent
+    start = Path(__file__).resolve()
+    for parent in (start, *start.parents):
+        if (parent / "sql" / "schema.sql").is_file():
+            return parent
     raise FileNotFoundError("Could not locate repository root containing sql/schema.sql")
 
 
@@ -65,6 +64,25 @@ def connect(conninfo: str) -> psycopg.Connection[tuple[Any, ...]]:
     conn.execute("SET statement_timeout = '15s'")
     conn.execute("SET lock_timeout = '10s'")
     return conn
+
+
+def fetch_one(
+    conn: psycopg.Connection[tuple[Any, ...]],
+    query: str,
+    params: tuple[Any, ...] = (),
+) -> tuple[Any, ...]:
+    row = conn.execute(query, params).fetchone()
+    if row is None:
+        raise RuntimeError(f"expected one row from query: {query}")
+    return row
+
+
+def fetch_int(
+    conn: psycopg.Connection[tuple[Any, ...]],
+    query: str,
+    params: tuple[Any, ...] = (),
+) -> int:
+    return int(fetch_one(conn, query, params)[0])
 
 
 def apply_sql_file(conninfo: str, path: Path) -> None:
@@ -117,9 +135,7 @@ def create_member(
 def grant_credit(
     conn: psycopg.Connection[tuple[Any, ...]], member_id: str, amount_micro: int
 ) -> int:
-    row = conn.execute("SELECT grant_credit(%s, %s)", (member_id, amount_micro)).fetchone()
-    assert row is not None
-    return int(row[0])
+    return fetch_int(conn, "SELECT grant_credit(%s, %s)", (member_id, amount_micro))
 
 
 def admit_job(
@@ -128,11 +144,11 @@ def admit_job(
     hold_micro: int,
     max_attempts: int = 3,
 ) -> tuple[str, int | None]:
-    row = conn.execute(
+    row = fetch_one(
+        conn,
         "SELECT status, job_id FROM admit_job(%s, %s, %s)",
         (member_id, hold_micro, max_attempts),
-    ).fetchone()
-    assert row is not None
+    )
     return str(row[0]), (int(row[1]) if row[1] is not None else None)
 
 
@@ -141,18 +157,11 @@ def claim_job(
     lease: timedelta,
     now: datetime | None = None,
 ) -> ClaimedJobRow | None:
-    if now is None:
-        row = conn.execute(
-            "SELECT job_id, member_id, org_id, hold_micro, attempt, max_attempts, lease_until "
-            "FROM claim_job(%s)",
-            (lease,),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT job_id, member_id, org_id, hold_micro, attempt, max_attempts, lease_until "
-            "FROM claim_job(%s, %s)",
-            (lease, now),
-        ).fetchone()
+    row = conn.execute(
+        "SELECT job_id, member_id, org_id, hold_micro, attempt, max_attempts, lease_until "
+        "FROM claim_job(%s, COALESCE(%s::timestamptz, now()))",
+        (lease, now),
+    ).fetchone()
     if row is None:
         return None
     return ClaimedJobRow(
@@ -173,17 +182,11 @@ def renew_lease(
     lease: timedelta,
     now: datetime | None = None,
 ) -> tuple[str, datetime | None]:
-    if now is None:
-        row = conn.execute(
-            "SELECT status, lease_until FROM renew_lease(%s, %s, %s)",
-            (job_id, attempt, lease),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT status, lease_until FROM renew_lease(%s, %s, %s, %s)",
-            (job_id, attempt, lease, now),
-        ).fetchone()
-    assert row is not None
+    row = fetch_one(
+        conn,
+        "SELECT status, lease_until FROM renew_lease(%s, %s, %s, COALESCE(%s::timestamptz, now()))",
+        (job_id, attempt, lease, now),
+    )
     return str(row[0]), cast(datetime | None, row[1])
 
 
@@ -194,11 +197,11 @@ def record_usage(
     call_id: str,
     cost_micro: int,
 ) -> str:
-    row = conn.execute(
+    row = fetch_one(
+        conn,
         "SELECT record_usage(%s, %s, %s, %s)",
         (job_id, attempt, call_id, cost_micro),
-    ).fetchone()
-    assert row is not None
+    )
     return str(row[0])
 
 
@@ -212,19 +215,12 @@ def finish_job(
     now: datetime | None = None,
 ) -> tuple[str, int, int]:
     result_json = json.dumps(result) if result is not None else None
-    if now is None:
-        row = conn.execute(
-            "SELECT status, charged_micro, absorbed_micro "
-            "FROM finish_job(%s, %s, %s, %s::jsonb, %s)",
-            (job_id, attempt, succeeded, result_json, failure),
-        ).fetchone()
-    else:
-        row = conn.execute(
-            "SELECT status, charged_micro, absorbed_micro "
-            "FROM finish_job(%s, %s, %s, %s::jsonb, %s, %s)",
-            (job_id, attempt, succeeded, result_json, failure, now),
-        ).fetchone()
-    assert row is not None
+    row = fetch_one(
+        conn,
+        "SELECT status, charged_micro, absorbed_micro "
+        "FROM finish_job(%s, %s, %s, %s::jsonb, %s, COALESCE(%s::timestamptz, now()))",
+        (job_id, attempt, succeeded, result_json, failure, now),
+    )
     return str(row[0]), int(row[1]), int(row[2])
 
 
@@ -232,9 +228,5 @@ def sweep_job(
     conn: psycopg.Connection[tuple[Any, ...]],
     now: datetime | None = None,
 ) -> int | None:
-    if now is None:
-        row = conn.execute("SELECT sweep_job()").fetchone()
-    else:
-        row = conn.execute("SELECT sweep_job(%s)", (now,)).fetchone()
-    assert row is not None
+    row = fetch_one(conn, "SELECT sweep_job(COALESCE(%s::timestamptz, now()))", (now,))
     return int(row[0]) if row[0] is not None else None

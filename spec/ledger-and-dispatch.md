@@ -222,24 +222,11 @@ CI can verify that the hammer catches its removal:
 
 ## 6. TypeScript Runtime Client (`typescript/`)
 
-- Uses `pg` (`Pool` / `PoolClient`) with `bigint` values parsed as JavaScript `bigint` (never lossy `number`).
-- Exports typed wrappers in `src/store.ts` (re-exported from `src/index.ts`):
-  - `RuntimeStore` class wrapping a `pg.Pool`:
-    - `createOrg(id: string, maxRunning: number): Promise<void>`
-    - `createMember(id: string, maxRunning: number, orgId?: string | null): Promise<void>` (also creates its zero-balance `wallet`)
-    - `grantCredit(memberId: string, amountMicro: bigint): Promise<bigint>`
-    - `admitJob(memberId: string, holdMicro: bigint, maxAttempts?: number): Promise<AdmitResult>`
-    - `claimJob(leaseMs: number, now?: Date): Promise<ClaimedJob | null>`
-    - `renewLease(jobId: bigint, attempt: number, leaseMs: number, now?: Date): Promise<RenewResult>`
-    - `recordUsage(jobId: bigint, attempt: number, callId: string, costMicro: bigint): Promise<'recorded' | 'duplicate'>`
-    - `finishJob(jobId: bigint, attempt: number, outcome: FinishInput, now?: Date): Promise<FinishResult>`
-    - `sweepJob(now?: Date): Promise<bigint | null>`
-    - `checkInvariants(): Promise<InvariantViolation[]>` (runs `sql/invariants.sql`)
-    - `close(): Promise<void>`
-- Discriminated union return types:
-  - `AdmitResult = { status: 'admitted'; jobId: bigint } | { status: 'member_cap' | 'org_cap' | 'insufficient_balance' }`
-  - `RenewResult = { status: 'ok'; leaseUntil: Date } | { status: 'stale' }`
-  - `FinishInput = { succeeded: true; result?: unknown } | { succeeded: false; failure: string }`
-  - `FinishResult = { status: 'ok'; chargedMicro: bigint; absorbedMicro: bigint } | { status: 'stale' }`
-  - `InvariantViolation = { invariant: string; detail: string }`
-- Helper `applySchema(pool: Pool, sqlDir?: string)` loads `sql/schema.sql` and `sql/functions.sql`.
+- Uses `pg` (`Pool` / `PoolClient`) with PostgreSQL `int8` (`bigint`) parsed as JavaScript `bigint`
+  per query (never lossy `number` and never mutating `pg`'s process-wide parsers).
+- `RuntimeStore` (`typescript/src/store.ts`) wraps all 7 SQL functions in explicit `READ COMMITTED`
+  transactions and exposes `createOrg`, `createMember`, `checkInvariants(sqlDir?)`, `getWallet`,
+  `getJob`, and `close()`.
+- Refusals and stale fencing tokens return discriminated unions (`AdmitResult`, `RenewResult`,
+  `FinishResult` in `typescript/src/types.ts`); programmer errors and unexpected SQL failures throw.
+- `applySchema(pool, sqlDir?)` loads `sql/schema.sql` and `sql/functions.sql`.

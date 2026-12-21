@@ -11,12 +11,14 @@ import tempfile
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
+
+import psycopg
 
 from llm_job_hammer import db
 from llm_job_hammer.provider import ErrorResponse, LocalProvider, ProviderRequest, StreamResponse
@@ -51,15 +53,32 @@ def _run_timed(name: str, fn: Callable[[], str | None]) -> ScenarioResult:
     return ScenarioResult(name=name, passed=True, elapsed_ms=elapsed, detail="ok")
 
 
-def _format_violations(violations: list[tuple[str, str]]) -> str:
+@contextlib.contextmanager
+def _connections(conninfo: str, count: int) -> Iterator[list[psycopg.Connection[tuple[Any, ...]]]]:
+    conns = [db.connect(conninfo) for _ in range(count)]
+    try:
+        yield conns
+    finally:
+        for conn in conns:
+            conn.close()
+
+
+def _invariant_error(conninfo: str, prefix: str = "") -> str | None:
+    violations = db.check_invariants(conninfo)
+    if not violations:
+        return None
     sample = "; ".join(f"{inv}({det})" for inv, det in violations[:5])
     extra = f" (+{len(violations) - 5} more)" if len(violations) > 5 else ""
-    return f"invariant violations: {sample}{extra}"
+    lead = f"{prefix}: " if prefix else ""
+    return f"{lead}invariant violations: {sample}{extra}"
 
 
-def _run_barrier_threads(
+def run_barrier_threads(
     tasks: list[Callable[[], Any]],
+    *,
+    join_timeout_s: float = 15.0,
 ) -> tuple[list[Any], list[Exception]]:
+    """Run callables concurrently behind a Barrier and return (results, errors)."""
     barrier = threading.Barrier(len(tasks))
     results: list[Any] = [None] * len(tasks)
     errors: list[Exception] = []
@@ -80,90 +99,114 @@ def _run_barrier_threads(
     for t in threads:
         t.start()
     for idx, t in enumerate(threads):
-        t.join(timeout=15.0)
+        t.join(timeout=join_timeout_s)
         if t.is_alive():
             with err_lock:
-                errors.append(TimeoutError(f"barrier thread {idx} hung beyond 15s"))
+                errors.append(TimeoutError(f"barrier thread {idx} hung beyond {join_timeout_s}s"))
     return results, errors
+
+
+def _worker_argv(
+    worker_cli: Path,
+    provider_url: str,
+    *,
+    lease_ms: int | None = None,
+    concurrency: int | None = None,
+    max_attempts: int | None = None,
+    throttle_threshold: int | None = None,
+    pacing_cooldown_ms: int | None = None,
+    base_backoff_ms: int | None = None,
+    max_backoff_ms: int | None = None,
+    poll_ms: int = 20,
+    exit_when_idle: bool = False,
+    log_path: Path | None = None,
+) -> list[str]:
+    argv = ["node", str(worker_cli), "--provider-url", provider_url, "--poll-ms", str(poll_ms)]
+    opts: tuple[tuple[str, int | None], ...] = (
+        ("--lease-ms", lease_ms),
+        ("--concurrency", concurrency),
+        ("--max-attempts-per-job", max_attempts),
+        ("--throttle-threshold", throttle_threshold),
+        ("--pacing-cooldown-ms", pacing_cooldown_ms),
+        ("--base-backoff-ms", base_backoff_ms),
+        ("--max-backoff-ms", max_backoff_ms),
+    )
+    for flag, value in opts:
+        if value is not None:
+            argv.extend([flag, str(value)])
+    if exit_when_idle:
+        argv.append("--exit-when-idle")
+    if log_path is not None:
+        argv.extend(["--log", str(log_path)])
+    return argv
+
+
+def _first_sql_error(errors: list[Exception], prefix: str) -> str | None:
+    if not errors:
+        return None
+    return f"{prefix}: SQL error: {type(errors[0]).__name__}: {errors[0]}"
 
 
 def scenario_cap_race(conninfo: str) -> ScenarioResult:
     """Race parallel admissions against solo-member and org concurrency caps."""
 
     def _body() -> str | None:
-        rounds = 5
-        solo_cap = 3
-        org_cap = 4
-        n_threads = 16
-        conns = [db.connect(conninfo) for _ in range(n_threads)]
-        try:
-            for r in range(rounds):
-                # Part A: Solo member (no org)
+        solo_cap, org_cap, n_threads = 3, 4, 16
+        with _connections(conninfo, n_threads) as conns:
+            for r in range(5):
+                # Solo member (no org)
                 db.reset_db(conninfo)
                 with db.connect(conninfo) as setup:
-                    db.create_member(setup, "solo", max_running=solo_cap, org_id=None)
+                    db.create_member(setup, "solo", max_running=solo_cap)
                     db.grant_credit(setup, "solo", 10_000)
 
-                results, errors = _run_barrier_threads(
+                results, errors = run_barrier_threads(
                     [partial(db.admit_job, c, "solo", 100) for c in conns]
                 )
-                if errors:
-                    return f"solo round {r}: SQL error: {type(errors[0]).__name__}: {errors[0]}"
-
+                if err := _first_sql_error(errors, f"solo round {r}"):
+                    return err
                 admitted = sum(1 for status, _ in results if status == "admitted")
                 with db.connect(conninfo) as check:
-                    row = check.execute(
+                    active = db.fetch_int(
+                        check,
                         "SELECT COUNT(*) FROM job WHERE member_id = 'solo' "
-                        "AND state IN ('queued', 'running')"
-                    ).fetchone()
-                    assert row is not None
-                    active = int(row[0])
-
+                        "AND state IN ('queued', 'running')",
+                    )
                 if admitted != solo_cap or active != solo_cap:
                     return (
                         f"solo round {r}: expected admitted={solo_cap} active={solo_cap}, "
                         f"got admitted={admitted} active={active}"
                     )
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"solo round {r}: {_format_violations(violations)}"
+                if inv := _invariant_error(conninfo, f"solo round {r}"):
+                    return inv
 
-                # Part B: Org cap across 8 members (2 threads per member)
+                # Org cap across 8 members (2 threads per member)
                 db.reset_db(conninfo)
                 with db.connect(conninfo) as setup:
                     db.create_org(setup, "org1", max_running=org_cap)
                     for m_idx in range(8):
-                        mid = f"m{m_idx}"
-                        db.create_member(setup, mid, max_running=5, org_id="org1")
-                        db.grant_credit(setup, mid, 10_000)
+                        db.create_member(setup, f"m{m_idx}", max_running=5, org_id="org1")
+                        db.grant_credit(setup, f"m{m_idx}", 10_000)
 
-                org_tasks: list[Callable[[], Any]] = [
-                    partial(db.admit_job, conns[i], f"m{i // 2}", 100) for i in range(n_threads)
-                ]
-                results, errors = _run_barrier_threads(org_tasks)
-                if errors:
-                    return f"org round {r}: SQL error: {type(errors[0]).__name__}: {errors[0]}"
-
+                results, errors = run_barrier_threads(
+                    [partial(db.admit_job, conns[i], f"m{i // 2}", 100) for i in range(n_threads)]
+                )
+                if err := _first_sql_error(errors, f"org round {r}"):
+                    return err
                 admitted = sum(1 for status, _ in results if status == "admitted")
                 with db.connect(conninfo) as check:
-                    row = check.execute(
+                    active = db.fetch_int(
+                        check,
                         "SELECT COUNT(*) FROM job WHERE org_id = 'org1' "
-                        "AND state IN ('queued', 'running')"
-                    ).fetchone()
-                    assert row is not None
-                    active = int(row[0])
-
+                        "AND state IN ('queued', 'running')",
+                    )
                 if admitted != org_cap or active != org_cap:
                     return (
                         f"org round {r}: expected admitted={org_cap} active={org_cap}, "
                         f"got admitted={admitted} active={active}"
                     )
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"org round {r}: {_format_violations(violations)}"
-        finally:
-            for c in conns:
-                c.close()
+                if inv := _invariant_error(conninfo, f"org round {r}"):
+                    return inv
         return None
 
     return _run_timed("cap_race", _body)
@@ -173,12 +216,9 @@ def scenario_last_dollar(conninfo: str) -> ScenarioResult:
     """Race finishing jobs and new admissions against a tight wallet."""
 
     def _body() -> str | None:
-        rounds = 15
-        n_finish = 4
-        n_admit = 4
-        conns = [db.connect(conninfo) for _ in range(n_finish + n_admit)]
-        try:
-            for r in range(rounds):
+        n_finish, n_admit = 4, 4
+        with _connections(conninfo, n_finish + n_admit) as conns:
+            for r in range(15):
                 db.reset_db(conninfo)
                 job_ids: list[int] = []
                 with db.connect(conninfo) as setup:
@@ -197,14 +237,11 @@ def scenario_last_dollar(conninfo: str) -> ScenarioResult:
                 tasks: list[Callable[[], Any]] = [
                     partial(db.finish_job, conns[i], jid, 1, True, result={"ok": True})
                     for i, jid in enumerate(job_ids)
-                ]
-                for i in range(n_admit):
-                    tasks.append(partial(db.admit_job, conns[n_finish + i], "m1", 20))
+                ] + [partial(db.admit_job, conns[n_finish + i], "m1", 20) for i in range(n_admit)]
 
-                results, errors = _run_barrier_threads(tasks)
-                if errors:
-                    return f"round {r}: SQL error: {type(errors[0]).__name__}: {errors[0]}"
-
+                results, errors = run_barrier_threads(tasks)
+                if err := _first_sql_error(errors, f"round {r}"):
+                    return err
                 for i in range(n_finish):
                     fin_status, _, _ = results[i]
                     if fin_status != "ok":
@@ -213,13 +250,8 @@ def scenario_last_dollar(conninfo: str) -> ScenarioResult:
                     adm_status, _ = results[n_finish + i]
                     if adm_status not in ("admitted", "insufficient_balance"):
                         return f"round {r}: unexpected admit status {adm_status!r}"
-
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"round {r}: {_format_violations(violations)}"
-        finally:
-            for c in conns:
-                c.close()
+                if inv := _invariant_error(conninfo, f"round {r}"):
+                    return inv
         return None
 
     return _run_timed("last_dollar", _body)
@@ -229,11 +261,9 @@ def scenario_late_usage(conninfo: str) -> ScenarioResult:
     """Race finish_job against concurrent record_usage calls on the same job."""
 
     def _body() -> str | None:
-        rounds = 15
         n_usage = 8
-        conns = [db.connect(conninfo) for _ in range(n_usage + 1)]
-        try:
-            for r in range(rounds):
+        with _connections(conninfo, n_usage + 1) as conns:
+            for r in range(15):
                 db.reset_db(conninfo)
                 with db.connect(conninfo) as setup:
                     db.create_member(setup, "m1", max_running=5)
@@ -247,57 +277,47 @@ def scenario_late_usage(conninfo: str) -> ScenarioResult:
 
                 tasks: list[Callable[[], Any]] = [
                     partial(db.finish_job, conns[0], claimed.job_id, 1, True, result={"done": True})
+                ] + [
+                    partial(db.record_usage, conns[i + 1], claimed.job_id, 1, f"r{r}-call-{i}", 40)
+                    for i in range(n_usage)
                 ]
+                results, errors = run_barrier_threads(tasks)
+                if err := _first_sql_error(errors, f"round {r}"):
+                    return err
+                if results[0][0] != "ok":
+                    return f"round {r}: finish_job expected 'ok', got {results[0][0]!r}"
                 for i in range(n_usage):
-                    tasks.append(
-                        partial(
-                            db.record_usage, conns[i + 1], claimed.job_id, 1, f"r{r}-call-{i}", 40
+                    if results[i + 1] != "recorded":
+                        return (
+                            f"round {r}: record_usage[{i}] expected 'recorded', "
+                            f"got {results[i + 1]!r}"
                         )
-                    )
-
-                results, errors = _run_barrier_threads(tasks)
-                if errors:
-                    return f"round {r}: SQL error: {type(errors[0]).__name__}: {errors[0]}"
-
-                fin_status, _, _ = results[0]
-                if fin_status != "ok":
-                    return f"round {r}: finish_job expected 'ok', got {fin_status!r}"
-                for i in range(n_usage):
-                    u_status = results[i + 1]
-                    if u_status != "recorded":
-                        return f"round {r}: record_usage[{i}] expected 'recorded', got {u_status!r}"
 
                 with db.connect(conninfo) as check:
-                    unsettled = check.execute(
+                    unsettled = db.fetch_int(
+                        check,
                         "SELECT COUNT(*) FROM usage WHERE job_id = %s AND charged_micro IS NULL",
                         (claimed.job_id,),
-                    ).fetchone()
-                    assert unsettled is not None
-                    if int(unsettled[0]) != 0:
-                        return f"round {r}: {unsettled[0]} usage rows left with charged_micro NULL"
-
-                    usage_sum_row = check.execute(
+                    )
+                    if unsettled != 0:
+                        return f"round {r}: {unsettled} usage rows left with charged_micro NULL"
+                    usage_sum = db.fetch_int(
+                        check,
                         "SELECT COALESCE(SUM(charged_micro), 0) FROM usage WHERE job_id = %s",
                         (claimed.job_id,),
-                    ).fetchone()
-                    ledger_row = check.execute(
+                    )
+                    ledger_charge = db.fetch_int(
+                        check,
                         "SELECT COALESCE(-SUM(amount_micro), 0) FROM ledger_entry "
                         "WHERE job_id = %s AND kind = 'charge'",
                         (claimed.job_id,),
-                    ).fetchone()
-                    assert usage_sum_row is not None and ledger_row is not None
-                    if int(usage_sum_row[0]) != int(ledger_row[0]):
+                    )
+                    if usage_sum != ledger_charge:
                         return (
-                            f"round {r}: usage charged {usage_sum_row[0]} "
-                            f"!= ledger charge {ledger_row[0]}"
+                            f"round {r}: usage charged {usage_sum} != ledger charge {ledger_charge}"
                         )
-
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"round {r}: {_format_violations(violations)}"
-        finally:
-            for c in conns:
-                c.close()
+                if inv := _invariant_error(conninfo, f"round {r}"):
+                    return inv
         return None
 
     return _run_timed("late_usage", _body)
@@ -345,16 +365,7 @@ def scenario_worker_killed(conninfo: str) -> ScenarioResult:
         with LocalProvider(handler) as provider:
             try:
                 w1 = subprocess.Popen(
-                    [
-                        "node",
-                        str(worker_cli),
-                        "--provider-url",
-                        provider.url,
-                        "--lease-ms",
-                        "300",
-                        "--poll-ms",
-                        "20",
-                    ],
+                    _worker_argv(worker_cli, provider.url, lease_ms=300),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     env=worker_env,
@@ -374,17 +385,7 @@ def scenario_worker_killed(conninfo: str) -> ScenarioResult:
                 time.sleep(0.45)
 
                 w2 = subprocess.Popen(
-                    [
-                        "node",
-                        str(worker_cli),
-                        "--provider-url",
-                        provider.url,
-                        "--lease-ms",
-                        "300",
-                        "--poll-ms",
-                        "20",
-                        "--exit-when-idle",
-                    ],
+                    _worker_argv(worker_cli, provider.url, lease_ms=300, exit_when_idle=True),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -406,21 +407,16 @@ def scenario_worker_killed(conninfo: str) -> ScenarioResult:
             return f"provider never saw attempt 2; seen attempts: {seen_attempts}"
 
         with db.connect(conninfo) as check:
-            job_row = check.execute(
-                "SELECT state, attempt FROM job WHERE id = %s", (job_id,)
-            ).fetchone()
-            if job_row is None:
-                return "job row missing"
-            state, attempt = str(job_row[0]), int(job_row[1])
-            if state != "succeeded" or attempt != 2:
+            state, attempt = db.fetch_one(
+                check, "SELECT state, attempt FROM job WHERE id = %s", (job_id,)
+            )
+            if str(state) != "succeeded" or int(attempt) != 2:
                 return f"expected job (succeeded, attempt=2), got ({state}, attempt={attempt})"
 
-            wallet_row = check.execute(
-                "SELECT balance_micro, held_micro FROM wallet WHERE member_id = 'm1'"
-            ).fetchone()
-            assert wallet_row is not None
-            balance, held = int(wallet_row[0]), int(wallet_row[1])
-            if balance != 1_600 or held != 0:
+            balance, held = db.fetch_one(
+                check, "SELECT balance_micro, held_micro FROM wallet WHERE member_id = 'm1'"
+            )
+            if int(balance) != 1_600 or int(held) != 0:
                 return (
                     f"expected wallet (balance=1600, held=0), got (balance={balance}, held={held})"
                 )
@@ -432,10 +428,7 @@ def scenario_worker_killed(conninfo: str) -> ScenarioResult:
             if len(charges) != 1 or int(charges[0][0]) != -400:
                 return f"expected single charge of -400, got {charges}"
 
-        violations = db.check_invariants(conninfo)
-        if violations:
-            return _format_violations(violations)
-        return None
+        return _invariant_error(conninfo)
 
     return _run_timed("worker_killed", _body)
 
@@ -444,9 +437,8 @@ def scenario_late_finisher(conninfo: str) -> ScenarioResult:
     """Verify a stale attempt finishing after reclaim returns stale and does not overwrite."""
 
     def _body() -> str | None:
-        rounds = 5
         with db.connect(conninfo) as conn:
-            for r in range(rounds):
+            for r in range(5):
                 db.reset_db(conninfo)
                 db.create_member(conn, "m1", max_running=2)
                 db.grant_credit(conn, "m1", 2_000)
@@ -473,12 +465,14 @@ def scenario_late_finisher(conninfo: str) -> ScenarioResult:
                 if late_status != "stale":
                     return f"round {r}: late finisher expected 'stale', got '{late_status}'"
 
-                mid_row = conn.execute(
-                    "SELECT state, attempt FROM job WHERE id = %s", (jid,)
-                ).fetchone()
-                assert mid_row is not None
-                if str(mid_row[0]) != "running" or int(mid_row[1]) != 2:
-                    return f"round {r}: job should still be running on attempt 2, got {mid_row}"
+                mid_state, mid_attempt = db.fetch_one(
+                    conn, "SELECT state, attempt FROM job WHERE id = %s", (jid,)
+                )
+                if str(mid_state) != "running" or int(mid_attempt) != 2:
+                    return (
+                        f"round {r}: job should still be running on attempt 2, "
+                        f"got ({mid_state}, {mid_attempt})"
+                    )
 
                 win_status, charged, absorbed = db.finish_job(
                     conn, jid, 2, True, result="from-attempt-2", now=t1
@@ -489,20 +483,20 @@ def scenario_late_finisher(conninfo: str) -> ScenarioResult:
                         f"got ({win_status!r}, {charged}, {absorbed})"
                     )
 
-                final_row = conn.execute(
-                    "SELECT state, attempt, result FROM job WHERE id = %s", (jid,)
-                ).fetchone()
-                assert final_row is not None
+                final_state, final_attempt, final_result = db.fetch_one(
+                    conn, "SELECT state, attempt, result FROM job WHERE id = %s", (jid,)
+                )
                 if (
-                    str(final_row[0]) != "succeeded"
-                    or int(final_row[1]) != 2
-                    or final_row[2] != "from-attempt-2"
+                    str(final_state) != "succeeded"
+                    or int(final_attempt) != 2
+                    or final_result != "from-attempt-2"
                 ):
-                    return f"round {r}: unexpected final job row: {final_row}"
-
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"round {r}: {_format_violations(violations)}"
+                    return (
+                        f"round {r}: unexpected final job row: "
+                        f"({final_state}, {final_attempt}, {final_result})"
+                    )
+                if inv := _invariant_error(conninfo, f"round {r}"):
+                    return inv
         return None
 
     return _run_timed("late_finisher", _body)
@@ -512,10 +506,8 @@ def scenario_sweep_race(conninfo: str) -> ScenarioResult:
     """Race sweep_job against finish_job on an expired out-of-attempts job."""
 
     def _body() -> str | None:
-        rounds = 15
-        conns = [db.connect(conninfo) for _ in range(4)]
-        try:
-            for r in range(rounds):
+        with _connections(conninfo, 4) as conns:
+            for r in range(15):
                 db.reset_db(conninfo)
                 with db.connect(conninfo) as setup:
                     db.create_member(setup, "m1", max_running=5)
@@ -524,7 +516,6 @@ def scenario_sweep_race(conninfo: str) -> ScenarioResult:
                     s_extra, _ = db.admit_job(setup, "m1", hold_micro=500, max_attempts=2)
                     if s_extra != "admitted":
                         return f"round {r}: extra admit failed: {s_extra}"
-
                     s_target, target_id = db.admit_job(setup, "m1", hold_micro=200, max_attempts=1)
                     if s_target != "admitted" or target_id is None:
                         return f"round {r}: target admit failed: {s_target}"
@@ -536,55 +527,47 @@ def scenario_sweep_race(conninfo: str) -> ScenarioResult:
                     c_target = db.claim_job(setup, timedelta(milliseconds=1), now=t_past)
                     if c_extra is None or c_target is None or c_target.job_id != target_id:
                         return f"round {r}: unexpected claim order: {c_extra}, {c_target}"
-
                     db.record_usage(setup, target_id, 1, f"r{r}-call", 100)
 
-                tasks: list[Callable[[], Any]] = [
-                    partial(db.sweep_job, conns[0]),
-                    partial(db.sweep_job, conns[1]),
-                    partial(db.finish_job, conns[2], target_id, 1, True, result={"won": True}),
-                    partial(db.sweep_job, conns[3]),
-                ]
-                results, errors = _run_barrier_threads(tasks)
-                if errors:
-                    return f"round {r}: SQL error: {type(errors[0]).__name__}: {errors[0]}"
+                results, errors = run_barrier_threads(
+                    [
+                        partial(db.sweep_job, conns[0]),
+                        partial(db.sweep_job, conns[1]),
+                        partial(db.finish_job, conns[2], target_id, 1, True, result={"won": True}),
+                        partial(db.sweep_job, conns[3]),
+                    ]
+                )
+                if err := _first_sql_error(errors, f"round {r}"):
+                    return err
 
                 swept_ids = [res for res in (results[0], results[1], results[3]) if res is not None]
                 fin_status, _, _ = results[2]
 
                 with db.connect(conninfo) as check:
-                    job_row = check.execute(
-                        "SELECT state FROM job WHERE id = %s", (target_id,)
-                    ).fetchone()
-                    wallet_row = check.execute(
-                        "SELECT balance_micro, held_micro FROM wallet WHERE member_id = 'm1'"
-                    ).fetchone()
-                    assert job_row is not None and wallet_row is not None
-                    state = str(job_row[0])
-                    balance, held = int(wallet_row[0]), int(wallet_row[1])
-                    if held != 500:
+                    state = str(
+                        db.fetch_one(check, "SELECT state FROM job WHERE id = %s", (target_id,))[0]
+                    )
+                    balance, held = db.fetch_one(
+                        check, "SELECT balance_micro, held_micro FROM wallet WHERE member_id = 'm1'"
+                    )
+                    if int(held) != 500:
                         return f"round {r}: expected held_micro=500, got {held}"
                     if fin_status == "ok":
-                        if swept_ids or state != "succeeded" or balance != 1_900:
+                        if swept_ids or state != "succeeded" or int(balance) != 1_900:
                             return (
                                 f"round {r}: status mismatch: finish='ok' but "
                                 f"swept={swept_ids} state={state} balance={balance}"
                             )
                     elif fin_status == "stale":
-                        if swept_ids != [target_id] or state != "failed" or balance != 2_000:
+                        if swept_ids != [target_id] or state != "failed" or int(balance) != 2_000:
                             return (
                                 f"round {r}: status mismatch: finish='stale' but "
                                 f"swept={swept_ids} state={state} balance={balance}"
                             )
                     else:
                         return f"round {r}: unexpected finish status {fin_status!r}"
-
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"round {r}: {_format_violations(violations)}"
-        finally:
-            for c in conns:
-                c.close()
+                if inv := _invariant_error(conninfo, f"round {r}"):
+                    return inv
         return None
 
     return _run_timed("sweep_race", _body)
@@ -594,11 +577,9 @@ def scenario_double_delivery(conninfo: str) -> ScenarioResult:
     """Send identical record_usage and finish_job calls from 6 concurrent connections."""
 
     def _body() -> str | None:
-        rounds = 5
         n_threads = 6
-        conns = [db.connect(conninfo) for _ in range(n_threads)]
-        try:
-            for r in range(rounds):
+        with _connections(conninfo, n_threads) as conns:
+            for r in range(5):
                 db.reset_db(conninfo)
                 with db.connect(conninfo) as setup:
                     db.create_member(setup, "m1", max_running=2)
@@ -611,60 +592,211 @@ def scenario_double_delivery(conninfo: str) -> ScenarioResult:
                         return f"round {r}: setup claim returned None"
 
                 call_id = f"r{r}-dup-call"
-                usage_results, usage_errors = _run_barrier_threads(
+                usage_results, usage_errors = run_barrier_threads(
                     [
                         partial(db.record_usage, conns[i], claimed.job_id, 1, call_id, 250)
                         for i in range(n_threads)
                     ]
                 )
-                if usage_errors:
-                    return (
-                        f"round {r}: record_usage error: "
-                        f"{type(usage_errors[0]).__name__}: {usage_errors[0]}"
-                    )
+                if err := _first_sql_error(usage_errors, f"round {r}"):
+                    return err
                 usage_counts = Counter(usage_results)
                 if usage_counts["recorded"] != 1 or usage_counts["duplicate"] != n_threads - 1:
                     return f"round {r}: unexpected record_usage counts: {dict(usage_counts)}"
 
-                finish_results, finish_errors = _run_barrier_threads(
+                finish_results, finish_errors = run_barrier_threads(
                     [
                         partial(db.finish_job, conns[i], claimed.job_id, 1, True, result={"r": r})
                         for i in range(n_threads)
                     ]
                 )
-                if finish_errors:
-                    return (
-                        f"round {r}: finish_job error: "
-                        f"{type(finish_errors[0]).__name__}: {finish_errors[0]}"
-                    )
+                if err := _first_sql_error(finish_errors, f"round {r}"):
+                    return err
                 finish_counts = Counter(status for status, _, _ in finish_results)
                 if finish_counts["ok"] != 1 or finish_counts["stale"] != n_threads - 1:
                     return f"round {r}: unexpected finish_job counts: {dict(finish_counts)}"
 
                 with db.connect(conninfo) as check:
-                    u_count = check.execute(
-                        "SELECT COUNT(*) FROM usage WHERE job_id = %s", (claimed.job_id,)
-                    ).fetchone()
+                    u_count = db.fetch_int(
+                        check, "SELECT COUNT(*) FROM usage WHERE job_id = %s", (claimed.job_id,)
+                    )
                     l_rows = check.execute(
                         "SELECT amount_micro FROM ledger_entry "
                         "WHERE job_id = %s AND kind = 'charge'",
                         (claimed.job_id,),
                     ).fetchall()
-                    assert u_count is not None
-                    if int(u_count[0]) != 1:
-                        return f"round {r}: expected 1 usage row, got {u_count[0]}"
+                    if u_count != 1:
+                        return f"round {r}: expected 1 usage row, got {u_count}"
                     if len(l_rows) != 1 or int(l_rows[0][0]) != -250:
                         return f"round {r}: expected single -250 charge, got {l_rows}"
-
-                violations = db.check_invariants(conninfo)
-                if violations:
-                    return f"round {r}: {_format_violations(violations)}"
-        finally:
-            for c in conns:
-                c.close()
+                if inv := _invariant_error(conninfo, f"round {r}"):
+                    return inv
         return None
 
     return _run_timed("double_delivery", _body)
+
+
+def _run_worker_jsonl(
+    worker_cli: Path,
+    conninfo: str,
+    provider_url: str,
+    log_path: Path,
+    *,
+    concurrency: int,
+    max_attempts: int,
+    throttle_threshold: int,
+    pacing_cooldown_ms: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    argv = _worker_argv(
+        worker_cli,
+        provider_url,
+        concurrency=concurrency,
+        max_attempts=max_attempts,
+        throttle_threshold=throttle_threshold,
+        pacing_cooldown_ms=pacing_cooldown_ms,
+        base_backoff_ms=15,
+        max_backoff_ms=50,
+        poll_ms=15,
+        exit_when_idle=True,
+        log_path=log_path,
+    )
+    proc = subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+        check=False,
+        env={**os.environ, "DATABASE_URL": conninfo},
+    )
+    if proc.returncode != 0:
+        return [], f"worker exited with code {proc.returncode}: {proc.stderr.strip()}"
+    if not log_path.is_file():
+        return [], "worker did not create JSONL log file"
+    records: list[dict[str, Any]] = [
+        json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line
+    ]
+    for rec in records:
+        if rec.get("type") == "call_attempt":
+            if "breaker" in rec or "breakerState" in rec:
+                return [], f"call_attempt leaked breaker state: {rec}"
+            cost = rec.get("costMicro")
+            if not isinstance(cost, int) or isinstance(cost, bool) or cost < 0:
+                return [], f"invalid costMicro on call_attempt: {rec}"
+    return records, None
+
+
+def _throttle_budget_phase(conninfo: str, worker_cli: Path) -> str | None:
+    """Persistent 429 storm proves per-job retry budget caps attempts at the exact limit."""
+    db.reset_db(conninfo)
+    budget_limit = 4
+    with db.connect(conninfo) as setup:
+        db.create_member(setup, "m1", max_running=5)
+        db.grant_credit(setup, "m1", 2_000)
+        for _ in range(2):
+            st, _ = db.admit_job(setup, "m1", hold_micro=200, max_attempts=1)
+            if st != "admitted":
+                return f"phase A setup admit failed: {st}"
+
+    def always_429(_req: ProviderRequest, _seq: int) -> ErrorResponse:
+        return ErrorResponse(status=429, message="rate limited", retry_after="0")
+
+    with LocalProvider(always_429) as provider, tempfile.TemporaryDirectory() as tmpdir:
+        records, err = _run_worker_jsonl(
+            worker_cli,
+            conninfo,
+            provider.url,
+            Path(tmpdir) / "a.jsonl",
+            concurrency=2,
+            max_attempts=budget_limit,
+            throttle_threshold=3,
+            pacing_cooldown_ms=60,
+        )
+        if err is not None:
+            return f"phase A: {err}"
+
+    attempts: Counter[str] = Counter()
+    for rec in records:
+        if rec.get("type") == "call_attempt":
+            if rec.get("outcome") != "rate_limited":
+                return f"phase A: expected rate_limited outcome, got {rec}"
+            attempts[str(rec.get("jobId"))] += 1
+    if len(attempts) != 2 or any(c != budget_limit for c in attempts.values()):
+        return (
+            f"phase A: expected each of 2 jobs to stop at exactly {budget_limit} attempts, "
+            f"got {dict(attempts)}"
+        )
+    if not any(
+        r.get("type") == "breaker_transition" and r.get("to") == "open_pacing" for r in records
+    ):
+        return "phase A: expected breaker_transition to open_pacing"
+
+    with db.connect(conninfo) as check:
+        states = [str(r[0]) for r in check.execute("SELECT state FROM job").fetchall()]
+        if states != ["failed", "failed"]:
+            return f"phase A: expected both jobs failed, got {states}"
+    return _invariant_error(conninfo, "phase A")
+
+
+def _throttle_recovery_phase(conninfo: str, worker_cli: Path) -> str | None:
+    """Transient 429 burst proves open_pacing -> half_open -> closed recovery."""
+    db.reset_db(conninfo)
+    recovery_budget = 5
+    with db.connect(conninfo) as setup:
+        db.create_member(setup, "m1", max_running=10)
+        db.grant_credit(setup, "m1", 5_000)
+        for _ in range(4):
+            st, _ = db.admit_job(setup, "m1", hold_micro=200, max_attempts=2)
+            if st != "admitted":
+                return f"phase B setup admit failed: {st}"
+
+    def transient_429(_req: ProviderRequest, seq: int) -> ErrorResponse | StreamResponse:
+        # Match concurrency=4 so a 200 cannot settle before three 429s open the breaker.
+        if seq <= 4:
+            return ErrorResponse(status=429, message="rate limited", retry_after="0")
+        return StreamResponse(
+            chunks=("ok-", "reply"), input_tokens=10, output_tokens=5, cost_micro=100
+        )
+
+    with LocalProvider(transient_429) as provider, tempfile.TemporaryDirectory() as tmpdir:
+        records, err = _run_worker_jsonl(
+            worker_cli,
+            conninfo,
+            provider.url,
+            Path(tmpdir) / "b.jsonl",
+            concurrency=4,
+            max_attempts=recovery_budget,
+            throttle_threshold=3,
+            pacing_cooldown_ms=120,
+        )
+        if err is not None:
+            return f"phase B: {err}"
+
+    transitions = [
+        (str(r.get("from")), str(r.get("to")))
+        for r in records
+        if r.get("type") == "breaker_transition"
+    ]
+    for edge in (("closed", "open_pacing"), ("open_pacing", "half_open"), ("half_open", "closed")):
+        if edge not in transitions:
+            return f"phase B: missing breaker transition {edge}; saw {transitions}"
+
+    attempts: Counter[str] = Counter()
+    saw_429 = False
+    for rec in records:
+        if rec.get("type") == "call_attempt":
+            attempts[str(rec.get("jobId"))] += 1
+            if rec.get("outcome") == "rate_limited":
+                saw_429 = True
+    if not saw_429:
+        return "phase B: expected rate_limited attempts in JSONL"
+    if any(c > recovery_budget for c in attempts.values()):
+        return f"phase B: job exceeded retry budget {recovery_budget}: {dict(attempts)}"
+
+    with db.connect(conninfo) as check:
+        states = [str(r[0]) for r in check.execute("SELECT state FROM job").fetchall()]
+        if states != ["succeeded"] * 4:
+            return f"phase B: expected all 4 jobs succeeded, got {states}"
+    return _invariant_error(conninfo, "phase B")
 
 
 def scenario_throttle_storm(conninfo: str) -> ScenarioResult:
@@ -672,186 +804,9 @@ def scenario_throttle_storm(conninfo: str) -> ScenarioResult:
 
     def _body() -> str | None:
         worker_cli = db.locate_worker_cli()
-        worker_env = {**os.environ, "DATABASE_URL": conninfo}
-
-        def run_worker(
-            provider_url: str,
-            log_path: Path,
-            concurrency: int,
-            max_attempts: int,
-            throttle_threshold: int,
-            pacing_cooldown_ms: int,
-        ) -> tuple[list[dict[str, Any]], str | None]:
-            proc = subprocess.run(
-                [
-                    "node",
-                    str(worker_cli),
-                    "--provider-url",
-                    provider_url,
-                    "--concurrency",
-                    str(concurrency),
-                    "--max-attempts-per-job",
-                    str(max_attempts),
-                    "--throttle-threshold",
-                    str(throttle_threshold),
-                    "--pacing-cooldown-ms",
-                    str(pacing_cooldown_ms),
-                    "--base-backoff-ms",
-                    "15",
-                    "--max-backoff-ms",
-                    "50",
-                    "--poll-ms",
-                    "15",
-                    "--exit-when-idle",
-                    "--log",
-                    str(log_path),
-                ],
-                capture_output=True,
-                text=True,
-                timeout=30.0,
-                check=False,
-                env=worker_env,
-            )
-            if proc.returncode != 0:
-                return [], f"worker exited with code {proc.returncode}: {proc.stderr.strip()}"
-            if not log_path.is_file():
-                return [], "worker did not create JSONL log file"
-            lines = [line for line in log_path.read_text(encoding="utf-8").splitlines() if line]
-            return [json.loads(line) for line in lines], None
-
-        def check_jsonl_shape(records: list[dict[str, Any]]) -> str | None:
-            for rec in records:
-                if rec.get("type") == "call_attempt":
-                    if "breaker" in rec or "breakerState" in rec:
-                        return f"call_attempt leaked breaker state: {rec}"
-                    cost = rec.get("costMicro")
-                    if not isinstance(cost, int) or isinstance(cost, bool) or cost < 0:
-                        return f"invalid costMicro on call_attempt: {rec}"
-            return None
-
-        # Phase A: Persistent 429 storm proves per-job retry budget caps attempts at exact limit.
-        db.reset_db(conninfo)
-        budget_limit = 4
-        with db.connect(conninfo) as setup:
-            db.create_member(setup, "m1", max_running=5)
-            db.grant_credit(setup, "m1", 2_000)
-            for _ in range(2):
-                st, _ = db.admit_job(setup, "m1", hold_micro=200, max_attempts=1)
-                if st != "admitted":
-                    return f"phase A setup admit failed: {st}"
-
-        def always_429(_req: ProviderRequest, _seq: int) -> ErrorResponse:
-            return ErrorResponse(status=429, message="rate limited", retry_after="0")
-
-        with (
-            LocalProvider(always_429) as provider_a,
-            tempfile.TemporaryDirectory() as tmpdir_a,
-        ):
-            recs_a, err_a = run_worker(
-                provider_a.url, Path(tmpdir_a) / "a.jsonl", 2, budget_limit, 3, 60
-            )
-            if err_a is not None:
-                return f"phase A: {err_a}"
-
-        shape_err = check_jsonl_shape(recs_a)
-        if shape_err is not None:
-            return f"phase A: {shape_err}"
-
-        attempts_a: Counter[str] = Counter()
-        for rec in recs_a:
-            if rec.get("type") == "call_attempt":
-                if rec.get("outcome") != "rate_limited":
-                    return f"phase A: expected rate_limited outcome, got {rec}"
-                attempts_a[str(rec.get("jobId"))] += 1
-
-        if len(attempts_a) != 2 or any(c != budget_limit for c in attempts_a.values()):
-            return (
-                f"phase A: expected each of 2 jobs to stop at exactly {budget_limit} attempts, "
-                f"got {dict(attempts_a)}"
-            )
-        if not any(
-            r.get("type") == "breaker_transition" and r.get("to") == "open_pacing" for r in recs_a
-        ):
-            return "phase A: expected breaker_transition to open_pacing"
-
-        with db.connect(conninfo) as check:
-            states_a = [str(r[0]) for r in check.execute("SELECT state FROM job").fetchall()]
-            if states_a != ["failed", "failed"]:
-                return f"phase A: expected both jobs failed, got {states_a}"
-        violations_a = db.check_invariants(conninfo)
-        if violations_a:
-            return f"phase A: {_format_violations(violations_a)}"
-
-        # Phase B: Transient 429 burst proves open_pacing -> half_open -> closed recovery.
-        db.reset_db(conninfo)
-        recovery_budget = 5
-        with db.connect(conninfo) as setup:
-            db.create_member(setup, "m1", max_running=10)
-            db.grant_credit(setup, "m1", 5_000)
-            for _ in range(4):
-                st, _ = db.admit_job(setup, "m1", hold_micro=200, max_attempts=2)
-                if st != "admitted":
-                    return f"phase B setup admit failed: {st}"
-
-        def transient_429(_req: ProviderRequest, seq: int) -> ErrorResponse | StreamResponse:
-            # Match concurrency=4 so a 200 cannot settle before three 429s open the breaker.
-            if seq <= 4:
-                return ErrorResponse(status=429, message="rate limited", retry_after="0")
-            return StreamResponse(
-                chunks=("ok-", "reply"),
-                input_tokens=10,
-                output_tokens=5,
-                cost_micro=100,
-            )
-
-        with (
-            LocalProvider(transient_429) as provider_b,
-            tempfile.TemporaryDirectory() as tmpdir_b,
-        ):
-            recs_b, err_b = run_worker(
-                provider_b.url, Path(tmpdir_b) / "b.jsonl", 4, recovery_budget, 3, 120
-            )
-            if err_b is not None:
-                return f"phase B: {err_b}"
-
-        shape_err = check_jsonl_shape(recs_b)
-        if shape_err is not None:
-            return f"phase B: {shape_err}"
-
-        transitions_b = [
-            (str(r.get("from")), str(r.get("to")))
-            for r in recs_b
-            if r.get("type") == "breaker_transition"
-        ]
-        for expected_edge in (
-            ("closed", "open_pacing"),
-            ("open_pacing", "half_open"),
-            ("half_open", "closed"),
-        ):
-            if expected_edge not in transitions_b:
-                return f"phase B: missing breaker transition {expected_edge}; saw {transitions_b}"
-
-        attempts_b: Counter[str] = Counter()
-        saw_429 = False
-        for rec in recs_b:
-            if rec.get("type") == "call_attempt":
-                attempts_b[str(rec.get("jobId"))] += 1
-                if rec.get("outcome") == "rate_limited":
-                    saw_429 = True
-        if not saw_429:
-            return "phase B: expected rate_limited attempts in JSONL"
-        if any(c > recovery_budget for c in attempts_b.values()):
-            return f"phase B: job exceeded retry budget {recovery_budget}: {dict(attempts_b)}"
-
-        with db.connect(conninfo) as check:
-            states_b = [str(r[0]) for r in check.execute("SELECT state FROM job").fetchall()]
-            if states_b != ["succeeded"] * 4:
-                return f"phase B: expected all 4 jobs succeeded, got {states_b}"
-
-        violations_b = db.check_invariants(conninfo)
-        if violations_b:
-            return f"phase B: {_format_violations(violations_b)}"
-        return None
+        if err := _throttle_budget_phase(conninfo, worker_cli):
+            return err
+        return _throttle_recovery_phase(conninfo, worker_cli)
 
     return _run_timed("throttle_storm", _body)
 
@@ -874,8 +829,4 @@ def run_all_scenarios(
 ) -> list[ScenarioResult]:
     """Run the selected (or all) scenarios in order."""
     names = scenario_names if scenario_names is not None else list(ALL_SCENARIOS)
-    results: list[ScenarioResult] = []
-    for name in names:
-        fn = ALL_SCENARIOS[name]
-        results.append(fn(conninfo))
-    return results
+    return [ALL_SCENARIOS[name](conninfo) for name in names]

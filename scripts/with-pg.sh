@@ -13,9 +13,9 @@ if [ -n "${PG_BIN:-}" ]; then
   export PATH="${PG_BIN}:${PATH}"
 fi
 
-for cmd in initdb pg_ctl createdb pg_isready; do
+for cmd in initdb pg_ctl createdb pg_isready python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "missing PostgreSQL binary '$cmd': set DATABASE_URL, set PG_BIN, or put PostgreSQL on PATH" >&2
+    echo "missing required binary '$cmd': set DATABASE_URL, set PG_BIN, or put PostgreSQL and python3 on PATH" >&2
     exit 1
   fi
 done
@@ -30,16 +30,26 @@ cleanup() {
 trap cleanup EXIT
 
 initdb -D "$pgdata" -U postgres --auth=trust -E UTF8 --locale=C >/dev/null 2>&1
-pg_ctl -D "$pgdata" -l "$pgdata/postgres.log" \
+if ! pg_ctl -D "$pgdata" -l "$pgdata/postgres.log" \
   -o "-p ${port} -k ${pgdata} -c listen_addresses=127.0.0.1 -c max_connections=200" \
-  start >/dev/null
+  start >/dev/null; then
+  cat "$pgdata/postgres.log" >&2 || true
+  exit 1
+fi
 
+ready=0
 for _ in $(seq 1 50); do
   if pg_isready -h 127.0.0.1 -p "$port" -U postgres >/dev/null 2>&1; then
+    ready=1
     break
   fi
   sleep 0.1
 done
+if [ "$ready" -ne 1 ]; then
+  echo "PostgreSQL did not become ready on port ${port}" >&2
+  cat "$pgdata/postgres.log" >&2 || true
+  exit 1
+fi
 
 createdb -h 127.0.0.1 -p "$port" -U postgres llm_job_runtime
 export DATABASE_URL="postgres://postgres@127.0.0.1:${port}/llm_job_runtime"

@@ -20,8 +20,8 @@ const USAGE = `usage: worker-cli --provider-url <url> [options]
   --error-threshold <n>       consecutive server failures that open it in refusing mode (default 3)
   --pacing-cooldown-ms <int>  (default 500)
   --refusing-cooldown-ms <int> (default 1000)
-  --base-backoff-ms <int>     (default 50)
-  --max-backoff-ms <int>      (default 500)
+  --base-backoff-ms <int>     (default 100)
+  --max-backoff-ms <int>      (default 2000)
   --poll-ms <int>             sleep when no job is claimable (default 25)
   --concurrency <n>           jobs at once, sharing one breaker (default 1)
   --exit-when-idle            exit 0 once nothing is claimable and no job is running

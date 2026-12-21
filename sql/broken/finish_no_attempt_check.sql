@@ -12,7 +12,6 @@ AS $$
 #variable_conflict use_column
 DECLARE
   v_job job%ROWTYPE;
-  v_member_id text;
   v_balance bigint;
   v_held bigint;
   v_total_cost numeric;
@@ -40,7 +39,7 @@ BEGIN
     RETURN;
   END IF;
 
-  SELECT w.member_id, w.balance_micro, w.held_micro INTO v_member_id, v_balance, v_held
+  SELECT w.balance_micro, w.held_micro INTO v_balance, v_held
   FROM wallet w
   WHERE w.member_id = v_job.member_id
   FOR UPDATE;
@@ -66,11 +65,11 @@ BEGIN
   UPDATE wallet w
   SET held_micro = w.held_micro - v_job.hold_micro,
       balance_micro = w.balance_micro - v_charge
-  WHERE w.member_id = v_member_id;
+  WHERE w.member_id = v_job.member_id;
 
   IF v_charge > 0 THEN
     INSERT INTO ledger_entry (member_id, job_id, kind, amount_micro)
-    VALUES (v_member_id, p_job_id, 'charge', -v_charge);
+    VALUES (v_job.member_id, p_job_id, 'charge', -v_charge);
   END IF;
 
   IF p_succeeded THEN

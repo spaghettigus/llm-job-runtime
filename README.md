@@ -54,41 +54,23 @@ missing.
 
 ## Why Each Module Exists
 
-### Ledger and dispatch (`sql/functions.sql`, `typescript/src/store.ts`)
+**Ledger and dispatch** (`sql/functions.sql`, `typescript/src/store.ts`) puts admission, credit holds, usage
+recording, settlement and sweeping into seven PostgreSQL functions with one global lock order (member advisory
+lock, organisation row `FOR NO KEY UPDATE`, job row, wallet row), so every worker and test client enforces the
+same invariants without deadlocking. Details and table constraints live in [`docs/design.md`](docs/design.md) and
+[`spec/ledger-and-dispatch.md`](spec/ledger-and-dispatch.md).
 
-Every function acquires locks in one order—member advisory lock, organisation row (`FOR NO KEY UPDATE`), job row
-(`FOR UPDATE` or `FOR SHARE`), wallet row (`FOR UPDATE`)—so no two functions can deadlock. `admit_job` checks the
-member cap, the organisation cap and the free balance (`balance_micro - held_micro`) before inserting the job and
-raising `held_micro` in the same transaction. `record_usage` locks the job row `FOR SHARE` so a usage row cannot
-read `state = 'running'`, wait on the foreign-key check while `finish_job` commits, and land as unsettled
-(`charged_micro IS NULL`) on a terminal job. `finish_job` charges only the winning attempt's usage up to free
-balance plus the job's own hold, absorbs any remainder and any earlier attempt's spend, writes at most one
-`'charge'` ledger entry, and ignores stale attempts. `sweep_job` handles one expired out-of-attempts job per
-transaction, because sweeping several jobs in one transaction would hold one member's wallet while waiting on their
-next job row and deadlock with `finish_job`.
+**Model gateway** (`typescript/src/gateway.ts`, `sse.ts`, `budget.ts`, `breaker.ts`, `telemetry.ts`) reassembles
+SSE replies with exact `bigint` costs beyond 2⁵³, cuts stalled streams whose idle deadline is not reset by
+keep-alive pings, shares one retry budget across every call in a job, and separates throttling (`open_pacing`)
+from outages (`open_refusing`) while keeping neutral deadline cuts from moving the breaker. Full rules live in
+[`spec/gateway.md`](spec/gateway.md).
 
-### Model gateway (`typescript/src/gateway.ts`, `sse.ts`, `budget.ts`, `breaker.ts`, `telemetry.ts`)
-
-Server-sent events are reassembled across arbitrary UTF-8 chunk boundaries into the same `ModelResponse` shape a
-non-streamed JSON call returns, with integer `costMicro` preserved as `bigint` beyond 2⁵³. The idle deadline
-resets only on non-empty content deltas, never on `: keep-alive` comments or `event: ping` frames, because a
-stalled upstream can keep sending keep-alives indefinitely. One `RetryBudget` per job caps total attempts across
-every call in the job and honours `Retry-After` only when it fits before the job deadline. The circuit breaker
-separates throttling from outages: consecutive 429s open `open_pacing` (callers wait out the cooldown behind one
-half-open probe), while consecutive 5xx or stall failures open `open_refusing` (callers fail at once without
-spending retry budget). Outcomes that say nothing about service health, such as a call cut by the job's own
-deadline or a client 4xx, do not move the breaker and release a half-open probe slot without wedging it. Every
-attempt writes one JSONL line, and breaker state changes are emitted on their own lines rather than attached to
-call records.
-
-### Concurrency hammer and model test (`python/`)
-
-Unit tests on a single connection cannot prove that a lock is held at the right time. The hammer drives concurrent
-PostgreSQL connections behind thread barriers, kills a real Node worker process mid-stream with `SIGKILL`, drives
-persistent and transient 429 bursts through a real worker, and runs `sql/invariants.sql` after every round. A
-Hypothesis `RuleBasedStateMachine` then applies random sequences of grants, admissions, claims, renewals, usage,
-finishes, clock advances and sweeps to both PostgreSQL and an in-memory Python model (`model.py`), asserting
-identical return values, wallet balances, full job rows, usage allocations and ledger history after every step.
+**Concurrency hammer and model test** (`python/`) proves the guards work under real contention instead of relying
+on single-connection unit tests: concurrent PostgreSQL connections behind thread barriers, real Node worker
+processes killed mid-stream with `SIGKILL`, persistent and transient 429 storms, six broken SQL variants that must
+fail, and a Hypothesis `RuleBasedStateMachine` comparing PostgreSQL against an in-memory reference model after
+every step.
 
 ## Design & Tradeoffs
 
@@ -167,7 +149,7 @@ with `DATABASE_URL` pointing at a running PostgreSQL 16 database, or `PG_BIN` po
 
 ```sh
 mise install       # fetches pinned Node, pnpm, Python, uv and just from mise.toml
-just verify        # TypeScript suite, Python suite, Hypothesis model test, hammer, broken variants
+just verify        # TypeScript suite + Python suite (hammer, broken variants, Hypothesis model test)
 ```
 
 Targeted recipes:

@@ -467,6 +467,17 @@ describe('SSE parsing and reassembly', () => {
       expect(parsed.response.costMicro).toBe(9007199254740993n);
     }
   });
+
+  it('rejects event: done when no event: usage arrived', async () => {
+    const raw =
+      'event: content_delta\ndata: {"text":"free?"}\n\n' +
+      'event: done\ndata: {"finishReason":"stop"}\n\n';
+    const parsed = await parseSseStream(once(raw));
+    expect(parsed).toMatchObject({
+      ok: false,
+      error: { outcome: 'server_error', code: 'protocol_error', retryable: true },
+    });
+  });
 });
 
 describe('idle deadline', () => {

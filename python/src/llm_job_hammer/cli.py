@@ -6,13 +6,13 @@ import argparse
 import os
 import platform
 import sys
-import threading
 import time
 from dataclasses import dataclass
+from functools import partial
 
 from llm_job_hammer import db
 from llm_job_hammer.broken import run_broken_variants
-from llm_job_hammer.scenarios import ALL_SCENARIOS, run_all_scenarios
+from llm_job_hammer.scenarios import ALL_SCENARIOS, run_all_scenarios, run_barrier_threads
 
 
 def _cmd_run(conninfo: str, runs: int, scenarios: list[str] | None) -> int:
@@ -22,8 +22,7 @@ def _cmd_run(conninfo: str, runs: int, scenarios: list[str] | None) -> int:
     print(f"{'Run':<5} {'Scenario':<18} {'Status':<8} {'Time (ms)':>10}  Detail")
     print("-" * 78)
     for run_idx in range(1, runs + 1):
-        results = run_all_scenarios(conninfo, scenarios)
-        for res in results:
+        for res in run_all_scenarios(conninfo, scenarios):
             status = "PASS" if res.passed else "FAIL"
             if not res.passed:
                 all_passed = False
@@ -45,12 +44,10 @@ def _cmd_broken(conninfo: str, runs: int) -> int:
         return 1
 
     all_caught = True
-
     print(f"{'Run':<5} {'Variant':<30} {'Scenario':<15} {'Result':<8} {'Time (ms)':>10}  Detail")
     print("-" * 98)
     for run_idx in range(1, runs + 1):
-        results = run_broken_variants(conninfo)
-        for res in results:
+        for res in run_broken_variants(conninfo):
             status = "CAUGHT" if res.caught else "MISSED"
             if not res.caught:
                 all_caught = False
@@ -82,14 +79,13 @@ def _percentile(sorted_vals: list[float], pct: float) -> float:
 def _bench_mode(conninfo: str, mode: str, n_threads: int, total_ops: int) -> BenchRow:
     ops_per_thread = max(1, total_ops // n_threads)
     actual_total = ops_per_thread * n_threads
-    warmup_ops = 5
 
     # Warm up plpgsql compilation on fresh connections before timing.
     db.reset_db(conninfo)
     with db.connect(conninfo) as setup:
-        db.create_member(setup, "warm", max_running=100, org_id=None)
+        db.create_member(setup, "warm", max_running=100)
         db.grant_credit(setup, "warm", 10_000)
-        for _ in range(warmup_ops):
+        for _ in range(5):
             db.admit_job(setup, "warm", 1)
 
     db.reset_db(conninfo)
@@ -98,62 +94,42 @@ def _bench_mode(conninfo: str, mode: str, n_threads: int, total_ops: int) -> Ben
 
     with db.connect(conninfo) as setup:
         if mode == "single_member":
-            db.create_member(setup, "m0", max_running=max_running, org_id=None)
+            db.create_member(setup, "m0", max_running=max_running)
             db.grant_credit(setup, "m0", credit)
             member_ids = ["m0"] * n_threads
         elif mode == "single_org":
             db.create_org(setup, "org0", max_running=max_running)
-            member_ids = []
-            for i in range(n_threads):
-                mid = f"m{i}"
+            member_ids = [f"m{i}" for i in range(n_threads)]
+            for mid in member_ids:
                 db.create_member(setup, mid, max_running=max_running, org_id="org0")
                 db.grant_credit(setup, mid, credit)
-                member_ids.append(mid)
         elif mode == "independent":
-            member_ids = []
-            for i in range(n_threads):
-                mid = f"m{i}"
-                db.create_member(setup, mid, max_running=max_running, org_id=None)
+            member_ids = [f"m{i}" for i in range(n_threads)]
+            for mid in member_ids:
+                db.create_member(setup, mid, max_running=max_running)
                 db.grant_credit(setup, mid, credit)
-                member_ids.append(mid)
         else:
             raise ValueError(f"Unknown bench mode: {mode}")
 
     conns = [db.connect(conninfo) for _ in range(n_threads)]
-    latencies: list[list[float]] = [[] for _ in range(n_threads)]
-    errors: list[Exception] = []
-    err_lock = threading.Lock()
-    barrier = threading.Barrier(n_threads)
 
-    def worker(idx: int) -> None:
-        conn = conns[idx]
-        mid = member_ids[idx]
-        local = latencies[idx]
-        try:
-            barrier.wait(timeout=10.0)
-            for _ in range(ops_per_thread):
-                t0 = time.perf_counter()
-                status, _ = db.admit_job(conn, mid, 1)
-                dt_ms = (time.perf_counter() - t0) * 1000.0
-                if status != "admitted":
-                    raise RuntimeError(f"Unexpected admit status in bench: {status}")
-                local.append(dt_ms)
-        except Exception as exc:
-            with err_lock:
-                errors.append(exc)
+    def run_thread(idx: int) -> list[float]:
+        conn, mid = conns[idx], member_ids[idx]
+        local: list[float] = []
+        for _ in range(ops_per_thread):
+            t0 = time.perf_counter()
+            status, _ = db.admit_job(conn, mid, 1)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            if status != "admitted":
+                raise RuntimeError(f"Unexpected admit status in bench: {status}")
+            local.append(dt_ms)
+        return local
 
     try:
-        threads = [
-            threading.Thread(target=worker, args=(i,), daemon=True) for i in range(n_threads)
-        ]
         wall_t0 = time.perf_counter()
-        for t in threads:
-            t.start()
-        for idx, t in enumerate(threads):
-            t.join(timeout=60.0)
-            if t.is_alive():
-                with err_lock:
-                    errors.append(TimeoutError(f"bench thread {idx} hung beyond 60s"))
+        results, errors = run_barrier_threads(
+            [partial(run_thread, i) for i in range(n_threads)], join_timeout_s=60.0
+        )
         wall_s = time.perf_counter() - wall_t0
     finally:
         for c in conns:
@@ -162,7 +138,7 @@ def _bench_mode(conninfo: str, mode: str, n_threads: int, total_ops: int) -> Ben
     if errors:
         raise errors[0]
 
-    all_lat = sorted(v for bucket in latencies for v in bucket)
+    all_lat = sorted(v for bucket in results for v in bucket)
     count = len(all_lat)
     return BenchRow(
         mode=mode,
@@ -179,7 +155,7 @@ def _cmd_bench(conninfo: str, total_ops: int) -> int:
     db.apply_schema(conninfo)
     cpu_count = os.cpu_count() or 1
     with db.connect(conninfo) as conn:
-        pg_ver = str((conn.execute("SHOW server_version").fetchone() or ("unknown",))[0])
+        pg_ver = str(db.fetch_one(conn, "SHOW server_version")[0])
     print(
         f"Machine: {platform.system()} {platform.release()} ({platform.machine()}), "
         f"{cpu_count} logical CPUs, PostgreSQL {pg_ver}, Python {platform.python_version()}"
@@ -236,18 +212,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    args = build_parser().parse_args(argv)
     conninfo = db.get_database_url(args.database_url)
 
     if args.command == "run":
         return _cmd_run(conninfo, args.runs, args.scenario)
     if args.command == "broken":
         return _cmd_broken(conninfo, args.runs)
-    if args.command == "bench":
-        return _cmd_bench(conninfo, args.total_ops)
-    parser.error(f"Unknown command: {args.command}")
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    return _cmd_bench(conninfo, args.total_ops)

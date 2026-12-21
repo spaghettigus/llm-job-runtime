@@ -110,14 +110,33 @@ export function parseCostMicro(value: unknown): bigint {
   throw new ProtocolError('costMicro must be a non-negative integer or a decimal string');
 }
 
+/** Parses a non-streamed JSON reply body. Integers in `costMicro` stay exact beyond 2^53. */
+export function parseJsonReply(text: string): ModelResponse {
+  const body = asObject(text, 'json');
+  const finishReason = body['finishReason'];
+  if (typeof body['text'] !== 'string') {
+    throw new ProtocolError('text must be a string');
+  }
+  if (finishReason !== 'stop' && finishReason !== 'length') {
+    throw new ProtocolError('finishReason must be "stop" or "length"');
+  }
+  return {
+    text: body['text'],
+    inputTokens: count(body['inputTokens'], 'inputTokens'),
+    outputTokens: count(body['outputTokens'], 'outputTokens'),
+    costMicro: parseCostMicro(body['costMicro']),
+    finishReason,
+  };
+}
+
 /**
  * Reads a server-sent event stream to its end and reassembles the reply a non-streamed call would
  * have returned. Chunks may split anywhere, including inside a multi-byte UTF-8 character or
  * between `\r` and `\n`. Lines end in `\n`, `\r\n` or `\r`.
  *
- * Failures are returned, not thrown: an `event: error` frame, a malformed frame and a stream that
- * ends before `event: done` (`stream_truncated`). Errors raised by the source itself, such as an
- * abort, propagate to the caller.
+ * Failures are returned, not thrown: an `event: error` frame, a malformed frame, `event: done`
+ * before `event: usage`, and a stream that ends before `event: done` (`stream_truncated`). Errors
+ * raised by the source itself, such as an abort, propagate to the caller.
  */
 export async function parseSseStream(
   source: ByteSource,
@@ -128,7 +147,7 @@ export async function parseSseStream(
   let eventName: string | undefined;
   let dataLines: string[] = [];
   let text = '';
-  let usage: SseUsage = { inputTokens: 0, outputTokens: 0, costMicro: 0n };
+  let usage: SseUsage | undefined;
   let result: SseResult | undefined;
   /** Read through a function: TypeScript does not see the assignments made in the closures. */
   const finished = (): SseResult | undefined => result;
@@ -177,6 +196,9 @@ export async function parseSseStream(
           const finishReason = body['finishReason'];
           if (finishReason !== 'stop' && finishReason !== 'length') {
             throw new ProtocolError('done.finishReason must be "stop" or "length"');
+          }
+          if (usage === undefined) {
+            throw new ProtocolError('event done arrived before event usage');
           }
           callbacks.onDone?.({ finishReason });
           result = { ok: true, response: { text, ...usage, finishReason } };
