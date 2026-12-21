@@ -67,8 +67,16 @@ jobs:
         with:
           install_args: just node pnpm python uv
       - run: just python
-      - run: just hammer 5
-      - run: just broken 5
+      - name: Hammer (5 runs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd python && uv run python -m llm_job_hammer run --runs 5 --markdown | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Broken SQL mutations (5 runs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd python && uv run python -m llm_job_hammer broken --runs 5 --markdown | tee -a "$GITHUB_STEP_SUMMARY"
 
   ci:
     if: always()

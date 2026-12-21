@@ -11,26 +11,85 @@ from dataclasses import dataclass
 from functools import partial
 
 from llm_job_hammer import db
-from llm_job_hammer.broken import run_broken_variants
-from llm_job_hammer.scenarios import ALL_SCENARIOS, run_all_scenarios, run_barrier_threads
+from llm_job_hammer.broken import (
+    BROKEN_VARIANTS,
+    BrokenVariantResult,
+    run_broken_variants,
+    variant_diff,
+)
+from llm_job_hammer.scenarios import (
+    ALL_SCENARIOS,
+    ScenarioResult,
+    run_all_scenarios,
+    run_barrier_threads,
+)
 
 
-def _cmd_run(conninfo: str, runs: int, scenarios: list[str] | None) -> int:
+def _md_escape(text: str) -> str:
+    first_line = text.splitlines()[0].strip() if text else ""
+    return (
+        first_line.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("|", r"\|")
+    )
+
+
+def _md_diff(lines: list[str]) -> str:
+    parts = []
+    for line in lines:
+        trimmed = line[1:].strip()
+        if not trimmed:
+            continue
+        body = f"{line[0]} {trimmed}"
+        escaped = (
+            body.replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("|", r"\|")
+            .replace("`", "&#96;")
+        )
+        parts.append(f"<code>{escaped}</code>")
+    return "<br>".join(parts)
+
+
+def _cmd_run(conninfo: str, runs: int, scenarios: list[str] | None, markdown: bool = False) -> int:
     db.apply_schema(conninfo)
     all_passed = True
+    by_name: dict[str, list[ScenarioResult]] = {}
 
-    print(f"{'Run':<5} {'Scenario':<18} {'Status':<8} {'Time (ms)':>10}  Detail")
-    print("-" * 78)
+    if not markdown:
+        print(f"{'Run':<5} {'Scenario':<18} {'Status':<8} {'Time (ms)':>10}  Detail")
+        print("-" * 78)
     for run_idx in range(1, runs + 1):
         for res in run_all_scenarios(conninfo, scenarios):
+            by_name.setdefault(res.name, []).append(res)
             status = "PASS" if res.passed else "FAIL"
             if not res.passed:
                 all_passed = False
-            print(f"{run_idx:<5} {res.name:<18} {status:<8} {res.elapsed_ms:>10.1f}  {res.detail}")
+            if not markdown:
+                print(
+                    f"{run_idx:<5} {res.name:<18} {status:<8} {res.elapsed_ms:>10.1f}  {res.detail}"
+                )
+
+    if markdown:
+        print(f"### Guards on ({runs} runs)\n")
+        print("| Scenario | Passes | Median (ms) | Status |")
+        print("|---|---:|---:|---|")
+        for name, items in by_name.items():
+            passed = sum(1 for r in items if r.passed)
+            med = _percentile(sorted(r.elapsed_ms for r in items), 50.0)
+            detail = (
+                "PASS"
+                if passed == len(items)
+                else _md_escape(next(r.detail for r in items if not r.passed))
+            )
+            print(f"| `{name}` | {passed} / {len(items)} | {med:.1f} | {detail} |")
+        print()
     return 0 if all_passed else 1
 
 
-def _cmd_broken(conninfo: str, runs: int) -> int:
+def _cmd_broken(conninfo: str, runs: int, markdown: bool = False) -> int:
     db.apply_schema(conninfo)
     # Confirm unbroken scenarios pass before testing broken variants.
     baseline = run_all_scenarios(
@@ -44,17 +103,40 @@ def _cmd_broken(conninfo: str, runs: int) -> int:
         return 1
 
     all_caught = True
-    print(f"{'Run':<5} {'Variant':<30} {'Scenario':<15} {'Result':<8} {'Time (ms)':>10}  Detail")
-    print("-" * 98)
+    by_variant: dict[str, list[BrokenVariantResult]] = {}
+    if not markdown:
+        print(
+            f"{'Run':<5} {'Variant':<30} {'Scenario':<15} {'Result':<8} {'Time (ms)':>10}  Detail"
+        )
+        print("-" * 98)
     for run_idx in range(1, runs + 1):
         for res in run_broken_variants(conninfo):
+            by_variant.setdefault(res.variant, []).append(res)
             status = "CAUGHT" if res.caught else "MISSED"
             if not res.caught:
                 all_caught = False
+            if not markdown:
+                print(
+                    f"{run_idx:<5} {res.variant:<30} {res.scenario:<15} "
+                    f"{status:<8} {res.elapsed_ms:>10.1f}  {res.detail}"
+                )
+
+    if markdown:
+        print(f"### Guards off: broken SQL mutations ({runs} runs)\n")
+        print(
+            "| Variant | Scenario | Caught | SQL mutation vs `functions.sql` | Observed failure |"
+        )
+        print("|---|---|---:|---|---|")
+        for variant_file, scenario_name, _ in BROKEN_VARIANTS:
+            items = by_variant[variant_file]
+            caught = sum(1 for r in items if r.caught)
+            diff_cell = _md_diff(variant_diff(variant_file))
+            obs = _md_escape(items[0].detail)
             print(
-                f"{run_idx:<5} {res.variant:<30} {res.scenario:<15} "
-                f"{status:<8} {res.elapsed_ms:>10.1f}  {res.detail}"
+                f"| `{variant_file}` | `{scenario_name}` | {caught} / {len(items)} "
+                f"| {diff_cell} | {obs} |"
             )
+        print()
     return 0 if all_caught else 1
 
 
@@ -196,9 +278,19 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional scenario name(s) to run (default: all 8).",
     )
+    p_run.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Print an aggregated GitHub-flavored Markdown summary table.",
+    )
 
     p_broken = sub.add_parser("broken", help="Verify all 6 broken SQL variants are caught.")
     p_broken.add_argument("--runs", type=int, default=1, help="Number of full passes (default: 1).")
+    p_broken.add_argument(
+        "--markdown",
+        action="store_true",
+        help="Print a GitHub-flavored Markdown table with live SQL mutation diffs.",
+    )
 
     p_bench = sub.add_parser("bench", help="Benchmark admit_job contention across thread counts.")
     p_bench.add_argument(
@@ -216,7 +308,7 @@ def main(argv: list[str] | None = None) -> int:
     conninfo = db.get_database_url(args.database_url)
 
     if args.command == "run":
-        return _cmd_run(conninfo, args.runs, args.scenario)
+        return _cmd_run(conninfo, args.runs, args.scenario, markdown=args.markdown)
     if args.command == "broken":
-        return _cmd_broken(conninfo, args.runs)
+        return _cmd_broken(conninfo, args.runs, markdown=args.markdown)
     return _cmd_bench(conninfo, args.total_ops)

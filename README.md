@@ -10,7 +10,7 @@ Where to start:
 
 1. [The design and lock order](docs/design.md), covering the tables, the SQL functions and the four invariants.
 2. [The specs](spec/ledger-and-dispatch.md) ([gateway spec](spec/gateway.md)) and [the canonical SQL invariants](sql/invariants.sql).
-3. [The concurrency hammer](python/src/llm_job_hammer/scenarios.py) and [the broken-on-purpose SQL variants](sql/broken) that prove each guard is tested.
+3. [The guards-on and guards-off proof tables](#guards-off-broken-on-purpose-20-consecutive-runs) ([six broken SQL variants](sql/broken)); every green [`ci` run](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml) also publishes live hammer results and 1–2 line SQL mutation diffs in its Job Summary.
 
 ```mermaid
 flowchart LR
@@ -99,12 +99,12 @@ fail with the matching failure signature, and restores `sql/functions.sql` in a 
 
 | Broken variant | Guard removed | Target scenario | Caught (20 runs) | Observed failure |
 |---|---|---|---:|---|
-| `admit_no_advisory_lock.sql` | Member advisory lock in `admit_job` | `cap_race` | 20 / 20 | Solo cap 3 overshot (15–16 admitted) |
-| `admit_no_org_lock.sql` | Org `FOR NO KEY UPDATE` in `admit_job` | `cap_race` | 20 / 20 | Org cap 4 overshot (7–8 admitted) |
-| `finish_no_wallet_lock.sql` | Wallet `FOR UPDATE` in `finish_job` | `last_dollar` | 20 / 20 | Stale free balance trips `CHECK (held_micro <= balance_micro)` |
-| `usage_no_job_lock.sql` | Job `FOR SHARE` in `record_usage` | `late_usage` | 20 / 20 | Usage rows land with `charged_micro IS NULL` on a succeeded job |
-| `finish_no_attempt_check.sql` | `attempt IS DISTINCT FROM p_attempt` in `finish_job` | `late_finisher` | 20 / 20 | Stale attempt 1 returns `ok` and overwrites attempt 2 |
-| `sweep_no_recheck.sql` | `FOR UPDATE SKIP LOCKED` in `sweep_job` | `sweep_race` | 20 / 20 | Double hold release (`held_micro` drops below 500 or trips `CHECK >= 0`) |
+| [`admit_no_advisory_lock.sql`](sql/broken/admit_no_advisory_lock.sql) | Member advisory lock in `admit_job` | `cap_race` | 20 / 20 | Solo cap 3 overshot (15–16 admitted) |
+| [`admit_no_org_lock.sql`](sql/broken/admit_no_org_lock.sql) | Org `FOR NO KEY UPDATE` in `admit_job` | `cap_race` | 20 / 20 | Org cap 4 overshot (7–8 admitted) |
+| [`finish_no_wallet_lock.sql`](sql/broken/finish_no_wallet_lock.sql) | Wallet `FOR UPDATE` in `finish_job` | `last_dollar` | 20 / 20 | Stale free balance trips `CHECK (held_micro <= balance_micro)` |
+| [`usage_no_job_lock.sql`](sql/broken/usage_no_job_lock.sql) | Job `FOR SHARE` in `record_usage` | `late_usage` | 20 / 20 | Usage rows land with `charged_micro IS NULL` on a succeeded job |
+| [`finish_no_attempt_check.sql`](sql/broken/finish_no_attempt_check.sql) | `attempt IS DISTINCT FROM p_attempt` in `finish_job` | `late_finisher` | 20 / 20 | Stale attempt 1 returns `ok` and overwrites attempt 2 |
+| [`sweep_no_recheck.sql`](sql/broken/sweep_no_recheck.sql) | `FOR UPDATE SKIP LOCKED` in `sweep_job` | `sweep_race` | 20 / 20 | Double hold release (`held_micro` drops below 500 or trips `CHECK >= 0`) |
 
 ### Cost of the admission lock under contention
 
