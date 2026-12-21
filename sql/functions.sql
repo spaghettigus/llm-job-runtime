@@ -215,7 +215,7 @@ END;
 $$;
 
 -- record_usage: records one model call's cost. Usage is recorded even for a stale attempt,
--- because the money was spent. A repeated call_id does nothing.
+-- because the money was spent. A repeated call_id with identical fields is a no-op; a conflicting one raises.
 CREATE OR REPLACE FUNCTION record_usage(
   p_job_id bigint,
   p_attempt integer,

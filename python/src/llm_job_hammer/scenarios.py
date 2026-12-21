@@ -362,7 +362,7 @@ def scenario_worker_killed(conninfo: str) -> ScenarioResult:
                 if not first_chunk_sent.wait(timeout=10.0):
                     return "worker 1 did not receive first SSE chunk within 10s"
 
-                # Deterministic SIGKILL mid-stream!
+                # Kill worker 1 mid-stream after the first SSE chunk is written.
                 w1.kill()
                 w1_rc = w1.wait(timeout=5.0)
                 w1 = None
@@ -529,10 +529,9 @@ def scenario_sweep_race(conninfo: str) -> ScenarioResult:
                     if s_target != "admitted" or target_id is None:
                         return f"round {r}: target admit failed: {s_target}"
 
-                    # Claim the extra job? No, claim orders by created_at, id.
-                    # Claim extra first, then target so target is claimed with expired lease!
+                    # Claim order is FIFO: claim the extra job on a long lease first, then the
+                    # target with an expired lease.
                     t_past = datetime.now(UTC) - timedelta(seconds=10)
-                    # Keep extra job alive with a long lease so sweep never touches it.
                     c_extra = db.claim_job(setup, timedelta(hours=1), now=t_past)
                     c_target = db.claim_job(setup, timedelta(milliseconds=1), now=t_past)
                     if c_extra is None or c_target is None or c_target.job_id != target_id:

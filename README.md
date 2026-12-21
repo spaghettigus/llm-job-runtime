@@ -46,11 +46,11 @@ a worker dies mid-stream or finishes after its lease has expired, a redelivered 
 overwrite a completed result. And when a provider stalls while sending keep-alive pings or returns a burst of HTTP
 429 responses, naive timeouts hang forever and retries at two layers multiply.
 
-Every one of those faults has a concrete fix that can be verified under real concurrency. Counting and inserting
-inside one `READ COMMITTED` transaction behind a fixed lock order enforces the caps. Holding an upper bound at
-admission and settling actual usage once under the job and wallet locks keeps every balance equal to the sum of its
-ledger entries. Fencing every write with an attempt number lets a late finisher lose cleanly, and switching off
-each guard one at a time proves the test suite actually notices when a lock is missing.
+Counting and inserting inside one `READ COMMITTED` transaction behind a fixed lock order enforces the caps.
+Holding an upper bound at admission and settling actual usage once under the job and wallet locks keeps every
+balance equal to the sum of its ledger entries. Fencing every write with an attempt number lets a late finisher
+lose cleanly, and switching off each guard one at a time proves the test suite actually notices when a lock is
+missing.
 
 ## Why Each Module Exists
 
@@ -70,7 +70,7 @@ next job row and deadlock with `finish_job`.
 ### Model gateway (`typescript/src/gateway.ts`, `sse.ts`, `budget.ts`, `breaker.ts`, `telemetry.ts`)
 
 Server-sent events are reassembled across arbitrary UTF-8 chunk boundaries into the same `ModelResponse` shape a
-non-streamed JSON call returns, with integer `costMicro` preserved as `bigint` beyond $2^{53}$. The idle deadline
+non-streamed JSON call returns, with integer `costMicro` preserved as `bigint` beyond 2⁵³. The idle deadline
 resets only on non-empty content deltas, never on `: keep-alive` comments or `event: ping` frames, because a
 stalled upstream can keep sending keep-alives indefinitely. One `RetryBudget` per job caps total attempts across
 every call in the job and honours `Retry-After` only when it fits before the job deadline. The circuit breaker
@@ -156,7 +156,7 @@ serialised lock-hold time in proportion to connection RTT.
 `admit_job`, `finish_job` and `sweep_job` raise under `REPEATABLE READ` or `SERIALIZABLE`, because a snapshot taken
 before a lock wait misses jobs or usage rows committed while waiting. Repeating a `call_id` in `record_usage` with
 identical `(job_id, attempt, cost_micro)` returns `'duplicate'`, whereas repeating it with a different job, attempt
-or cost raises an exception instead of silently dropping spend. Finally, a model call that already ran cannot be
+or cost raises an exception instead of silently dropping spend. A model call that already ran cannot be
 un-run, so when actual usage exceeds `(balance_micro - held_micro) + hold_micro`, `finish_job` charges up to the
 available balance and marks the remainder absorbed rather than failing settlement or driving a wallet negative.
 
