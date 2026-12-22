@@ -2,6 +2,10 @@
 
 Each release has a short note in [`docs/notes/`](docs/notes/) on what was learned while building it.
 
+## Unreleased
+
+- The README opens with what breaks when a lock is removed, and says how AI agents were used. American spelling.
+
 ## 0.1.0 (2026-12-21)
 
 - PostgreSQL schema, seven transaction functions (`grant_credit`, `admit_job`, `claim_job`, `renew_lease`,

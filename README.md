@@ -2,15 +2,25 @@
 
 [![ci](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml)
 
-Clean-room illustration simplified from a production system I built solo.
+Take one lock out of this code and a limit of 3 jobs lets in 15 or 16. I know because the repo keeps six broken
+copies of its own SQL functions, each missing one guard, and CI fails unless the tests catch every one.
+
+It covers the unglamorous side of calling a language model, like not charging someone twice because a worker died
+halfway through the job.
+
+Clean-room illustration simplified from a production system I built solo ([RPGLMS](https://rpglms.com/engineering/)).
+AI coding agents wrote most of the code and docs, working under my rules and from plans I approved. The broken copies
+are there because a passing test doesn't prove much until it has failed once.
 
 Dillon Augustus Simmons, Ed.D.
 
 Where to start:
 
-1. [The design and lock order](docs/design.md), covering the tables, the SQL functions and the four invariants.
-2. [The specs](spec/ledger-and-dispatch.md) ([gateway spec](spec/gateway.md)) and [the canonical SQL invariants](sql/invariants.sql).
-3. [The guards-on and guards-off proof tables](#guards-off-broken-on-purpose-20-consecutive-runs) ([six broken SQL variants](sql/broken)); every green [`ci` run](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml) also publishes live hammer results and 1–2 line SQL mutation diffs in its Job Summary.
+1. [What broke with each guard removed](#guards-off-broken-on-purpose-20-consecutive-runs), and [the six broken
+   copies](sql/broken). Every [`ci` run](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml)
+   posts fresh results in its Job Summary.
+2. [The design](docs/design.md): the tables, the lock order and the four things that have to stay true.
+3. The specs for the [ledger](spec/ledger-and-dispatch.md) and the [gateway](spec/gateway.md).
 
 ```mermaid
 flowchart LR
@@ -23,57 +33,50 @@ flowchart LR
     Q --> S["sweep_job (fail expired max-attempt job)"]
 ```
 
-This repository implements the job admission, credit-hold ledger, streaming model gateway and concurrency test
-suite for long-running language-model calls, in PostgreSQL SQL, TypeScript and Python. The rules that protect
-shared rows live in seven PostgreSQL functions (`sql/functions.sql`), so every worker process and test client
-goes through the same lock order. The gateway (`typescript/`) runs streamed calls on a virtual clock in unit tests
-and against a scripted local HTTP provider in worker tests. The hammer (`python/`) opens concurrent PostgreSQL
-connections, kills real Node worker processes mid-stream with `SIGKILL`, verifies six intentionally broken SQL
-variants fail, and checks PostgreSQL against an in-memory reference model under Hypothesis.
+The rules that protect shared rows live in seven PostgreSQL functions, so the workers and the hammer all go through the
+same locks in the same order. The gateway streams the model's reply and gives up when it stalls. The hammer opens a lot of
+connections at once, kills real Node workers mid-stream with `SIGKILL`, and checks that the money still adds up.
 
-See also [assessment-evals](https://github.com/spaghettigus/assessment-evals), which covers checking the output. The
-production system is described at [rpglms.com/engineering](https://rpglms.com/engineering/).
+See also [assessment-evals](https://github.com/spaghettigus/assessment-evals), which checks what the model wrote.
 
 | Part | Language | What it owns |
 |---|---|---|
-| [`sql/`](sql/functions.sql) | PostgreSQL SQL | Concurrency caps, micro-dollar credit holds and settlement, fenced claims, single-job sweep, canonical invariant query, six broken variants |
-| [`typescript/`](typescript/README.md) | TypeScript | Typed `bigint` store client, SSE stream reassembly, idle deadline, per-job retry budget, two-mode circuit breaker, JSONL records, worker CLI |
-| [`python/`](python/README.md) | Python | Eight concurrent and fault-injection hammer scenarios, broken-variant gate, Hypothesis stateful model test, contention benchmark |
+| [`sql/`](sql/functions.sql) | PostgreSQL SQL | Job limits, credit holds and settlement, claims, cleanup, [the invariant query](sql/invariants.sql), and the six broken copies |
+| [`typescript/`](typescript/README.md) | TypeScript | Database client, stream reassembly, idle deadline, retry budget, circuit breaker, call records, worker |
+| [`python/`](python/README.md) | Python | Eight hammer scenarios, the broken-copy gate, a Hypothesis model test, and a lock benchmark |
 
 ## The Problem
 
-A job that calls a language model takes seconds to minutes, costs money per call and can fail after work has
-already been billed. When several requests arrive for the same user or organisation at once, checking a running-job
-cap in application code before inserting lets concurrent requests read the same low count and exceed the cap. When
-a worker dies mid-stream or finishes after its lease has expired, a redelivered job can charge the wallet twice or
-overwrite a completed result. And when a provider stalls while sending keep-alive pings or returns a burst of HTTP
-429 responses, naive timeouts hang forever and retries at two layers multiply.
+A job that calls a language model takes seconds to minutes, costs money on every call and can fail after the money
+is spent.
 
-Counting and inserting inside one `READ COMMITTED` transaction behind a fixed lock order enforces the caps.
-Holding an upper bound at admission and settling actual usage once under the job and wallet locks keeps every
-balance equal to the sum of its ledger entries. Fencing every write with an attempt number lets a late finisher
-lose cleanly, and switching off each guard one at a time proves the test suite actually notices when a lock is
-missing.
+The obvious way to limit running jobs is to count them and then insert the new one. Requests that arrive together all
+read the same low count, and all of them get in. (An earlier version of the production system did exactly this.) A worker
+that dies mid-stream is a different problem: the job is delivered again, and the user can be charged for both attempts.
+Providers also stall while still sending keep-alive pings, so a simple timeout never fires, and a burst of HTTP 429s
+gets worse when two layers of code are both retrying.
+
+Here the count and the insert share one `READ COMMITTED` transaction behind a lock. Credit is held when a job is
+admitted and settled once at what the job actually cost, so every balance equals the sum of its ledger entries. Workers
+write with an attempt number, so one that finishes late can't overwrite the one that replaced it.
 
 ## Why Each Module Exists
 
-**Ledger and dispatch** (`sql/functions.sql`, `typescript/src/store.ts`) puts admission, credit holds, usage
-recording, settlement and sweeping into seven PostgreSQL functions with one global lock order (member advisory
-lock, organisation row `FOR NO KEY UPDATE`, job row, wallet row), so every worker and test client enforces the
-same invariants without deadlocking. Details and table constraints live in [`docs/design.md`](docs/design.md) and
+**Ledger and dispatch** (`sql/functions.sql`, `typescript/src/store.ts`). All seven functions follow one lock
+order: member advisory lock, organization row `FOR NO KEY UPDATE`, job row, wallet row. That order is what keeps two of
+them from deadlocking. The details are in [`docs/design.md`](docs/design.md) and
 [`spec/ledger-and-dispatch.md`](spec/ledger-and-dispatch.md).
 
-**Model gateway** (`typescript/src/gateway.ts`, `sse.ts`, `budget.ts`, `breaker.ts`, `telemetry.ts`) reassembles
-SSE replies with exact `bigint` costs beyond 2⁵³, cuts stalled streams whose idle deadline is not reset by
-keep-alive pings, shares one retry budget across every call in a job, and separates throttling (`open_pacing`)
-from outages (`open_refusing`) while keeping neutral deadline cuts from moving the breaker. Full rules live in
-[`spec/gateway.md`](spec/gateway.md).
+**Model gateway** (`typescript/src/gateway.ts`, `sse.ts`, `budget.ts`, `breaker.ts`, `telemetry.ts`). It puts a
+streamed reply back together, keeps costs exact past 2⁵³, and drops a stream that has stopped producing content even if
+the pings keep coming. Every call in a job draws on one retry budget. The circuit breaker treats throttling
+(`open_pacing`) and outages (`open_refusing`) separately, because a throttle is worth waiting out and a broken service
+isn't. The full rules are in [`spec/gateway.md`](spec/gateway.md).
 
-**Concurrency hammer and model test** (`python/`) proves the guards work under real contention instead of relying
-on single-connection unit tests: concurrent PostgreSQL connections behind thread barriers, real Node worker
-processes killed mid-stream with `SIGKILL`, persistent and transient 429 storms, six broken SQL variants that must
-fail, and a Hypothesis `RuleBasedStateMachine` comparing PostgreSQL against an in-memory reference model after
-every step.
+**Hammer and model test** (`python/`). A unit test on one connection can't show a race, so the hammer lines up many
+connections behind a barrier and lets them go together. It also kills workers, sends them 429 storms, and requires
+each broken copy to fail. A separate Hypothesis test runs random sequences of operations and compares PostgreSQL with a
+small in-memory model after every step.
 
 ## Design & Tradeoffs
 
@@ -95,10 +98,9 @@ Max, PostgreSQL 16.13).
 
 ### Guards off (broken on purpose, 20 consecutive runs)
 
-Each file in `sql/broken/` replaces one function in `sql/functions.sql` with a minimal diff removing a single guard.
-`just broken 20` verifies the unbroken baseline passes, installs each broken variant, requires its target scenario to
-fail with the matching failure signature, and restores `sql/functions.sql` in a `finally` block (120 / 120 caught in
-7.7 seconds).
+Each file in `sql/broken/` is one function from `sql/functions.sql` with one guard removed. `just broken 20` checks that
+the real functions pass, installs each broken copy, requires its scenario to fail in the expected way, and puts the real
+function back (120 / 120 caught in 7.7 seconds).
 
 | Broken variant | Guard removed | Target scenario | Caught (20 runs) | Observed failure |
 |---|---|---|---:|---|
@@ -130,20 +132,21 @@ size.
 | `single_org` | 8 | 8,474 | 0.77 | 1.70 | 3.03 |
 | `single_org` | 16 | 8,662 | 1.50 | 4.50 | 5.59 |
 
-Under 16 concurrent admissions on one member or one organisation, median admission latency rises from 0.93 ms to
-1.50–1.63 ms and throughput settles around 8,000–8,700 admissions per second. Holding the lock for the count and
-insert alone is cheap compared to a model call that takes several seconds. Even so, these figures were measured
-over local loopback with Python threads and no network round trip, so remote PostgreSQL latency will increase the
-serialised lock-hold time in proportion to connection RTT.
+With 16 concurrent admissions on one member or one organization, median latency goes from 0.93 ms to 1.50–1.63 ms and
+throughput settles around 8,000–8,700 admissions per second. A model call takes seconds, so the lock is cheap. That
+said, these figures come from one Mac talking to itself. With a remote PostgreSQL, the lock is also held for the
+network round trips, so expect worse.
 
 ### Key tradeoffs
 
-`admit_job`, `finish_job` and `sweep_job` raise under `REPEATABLE READ` or `SERIALIZABLE`, because a snapshot taken
-before a lock wait misses jobs or usage rows committed while waiting. Repeating a `call_id` in `record_usage` with
-identical `(job_id, attempt, cost_micro)` returns `'duplicate'`, whereas repeating it with a different job, attempt
-or cost raises an exception instead of silently dropping spend. A model call that already ran cannot be
-un-run, so when actual usage exceeds `(balance_micro - held_micro) + hold_micro`, `finish_job` charges up to the
-available balance and marks the remainder absorbed rather than failing settlement or driving a wallet negative.
+`admit_job`, `finish_job` and `sweep_job` refuse to run under `REPEATABLE READ` or `SERIALIZABLE`. A stricter isolation
+level sounds safer, but its snapshot is taken before the lock wait and misses whatever was committed during it.
+
+Sending the same `call_id` to `record_usage` twice returns `'duplicate'` if the job, attempt and cost match. If they
+don't, it raises, because dropping the second one quietly would lose track of money.
+
+A model call that already ran can't be un-run. When it costs more than the wallet can cover, `finish_job` charges what
+is there and records the rest as absorbed. It doesn't fail the job or let the balance go negative.
 
 ## Run the Tests Locally
 
@@ -171,17 +174,16 @@ Without `mise` or `just`, see [`typescript/README.md`](typescript/README.md) and
 
 ## What Is Intentionally Simplified / Out of Scope
 
-Nothing here is copied from the production codebase; every file was written clean-room from a specification with
-round defaults chosen to differ from production.
+Nothing here is copied from the production code. Every file was written from a spec, and the defaults are round numbers
+chosen to differ from production.
 
 | Area | This repository | Production system |
 |---|---|---|
 | Job queue and redelivery | PostgreSQL `job` table with `FOR UPDATE SKIP LOCKED`, leases and attempt fencing tokens (this repository's own stand-in) | Managed external task queue that redelivers jobs when a worker dies; `SKIP LOCKED` is used only in cleanup sweeps |
-| Ledger features | Single balance and hold per member, `grant` and `charge` entries | Multi-bucket credit reserves, expiring allowances, refunds and organisation pools |
+| Ledger features | Single balance and hold per member, `grant` and `charge` entries | Multi-bucket credit reserves, expiring allowances, refunds and organization pools |
 | Pricing and models | Scripted local HTTP provider with round token/cost fixtures | Real provider APIs, model routing, pricing schedules and plan multipliers |
 | Breaker and timeouts | Configurable round defaults (thresholds of 3, 500–1000 ms cooldowns, 5 s idle timeout) | Production-calibrated budgets, cooldowns and deadlines |
-| Queue fairness | First-in, first-out (`ORDER BY created_at, id`) | Per-organisation scheduling beyond hard concurrency caps |
+| Queue fairness | First-in, first-out (`ORDER BY created_at, id`) | Per-organization scheduling beyond hard concurrency caps |
 
-The hammer also tests against a single local PostgreSQL instance. It does not simulate primary failover, network
-partitions between the worker and PostgreSQL, or split-brain clocks across worker hosts (all SQL lease timestamps
-use PostgreSQL's clock).
+The hammer runs against one local PostgreSQL. It doesn't test failover, a network split between the worker and the
+database, or workers whose clocks disagree (every lease timestamp uses PostgreSQL's clock).

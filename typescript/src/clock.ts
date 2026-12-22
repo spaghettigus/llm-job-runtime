@@ -80,7 +80,7 @@ export class VirtualClock implements Clock {
     return this.current;
   }
 
-  /** Number of timers that have not fired and were not cancelled. */
+  /** Number of timers that have not fired and were not canceled. */
   get pendingTimers(): number {
     return this.timers.length;
   }

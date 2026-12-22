@@ -291,7 +291,7 @@ describe('VirtualClock', () => {
     expect(clock.pendingTimers).toBe(0);
   });
 
-  it('does not fire cancelled timers and rejects an aborted sleep', async () => {
+  it('does not fire canceled timers and rejects an aborted sleep', async () => {
     const clock = new VirtualClock();
     let fired = false;
     clock.setTimeout(() => (fired = true), 10).cancel();

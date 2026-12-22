@@ -20,7 +20,7 @@ const INT8_OID = 20;
 
 /**
  * Per-query type parsers. `int8` (`bigint`) becomes a JS `bigint`, never a lossy `number`. Passing
- * this on every query keeps the behaviour independent of how the caller built the pool and avoids
+ * this on every query keeps the behavior independent of how the caller built the pool and avoids
  * changing pg's process-wide parsers.
  */
 const TYPES = {

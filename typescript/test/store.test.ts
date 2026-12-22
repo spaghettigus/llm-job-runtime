@@ -177,7 +177,7 @@ describe('grant_credit', () => {
 });
 
 describe('admit_job', () => {
-  it('enforces the member cap for a member without an organisation', async () => {
+  it('enforces the member cap for a member without an organization', async () => {
     await makeMember('solo', 2, 1_000n);
     const a = await admit('solo', 100n);
     const b = await admit('solo', 100n);
@@ -196,7 +196,7 @@ describe('admit_job', () => {
     await admit('solo', 100n);
   });
 
-  it('enforces the organisation cap across members', async () => {
+  it('enforces the organization cap across members', async () => {
     await store.createOrg('org', 2);
     await makeMember('a', 5, 1_000n, 'org');
     await makeMember('b', 5, 1_000n, 'org');
@@ -208,7 +208,7 @@ describe('admit_job', () => {
     expect(await wallet('a')).toEqual({ balance: 1_000n, held: 100n });
   });
 
-  it('checks the member cap before the organisation cap', async () => {
+  it('checks the member cap before the organization cap', async () => {
     await store.createOrg('org', 1);
     await makeMember('a', 1, 1_000n, 'org');
     await admit('a', 10n);
@@ -240,7 +240,7 @@ describe('admit_job', () => {
     expect(await wallet('m')).toEqual({ balance: 0n, held: 0n });
   });
 
-  it('records the member organisation and max attempts on the job', async () => {
+  it('records the member organization and max attempts on the job', async () => {
     await store.createOrg('org', 3);
     await makeMember('m', 2, 100n, 'org');
     const jobId = await admit('m', 10n, 5);
@@ -257,7 +257,7 @@ describe('admit_job', () => {
     });
   });
 
-  it('rejects a zero cap for both member and organisation', async () => {
+  it('rejects a zero cap for both member and organization', async () => {
     await store.createOrg('zero-org', 0);
     await makeMember('zero-member', 0, 100n);
     await makeMember('in-zero-org', 2, 100n, 'zero-org');
@@ -297,7 +297,7 @@ describe('admit_job', () => {
     expect(results.filter((r) => r.status === 'member_cap')).toHaveLength(9);
   });
 
-  it('never exceeds the organisation cap under parallel admissions', async () => {
+  it('never exceeds the organization cap under parallel admissions', async () => {
     await store.createOrg('org', 4);
     const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
     for (const id of ids) {
@@ -958,34 +958,31 @@ describe('checkInvariants', () => {
 });
 
 describe('broken variants', () => {
-  it.each(BROKEN_FILES)(
-    '%s installs cleanly and functions.sql restores behaviour',
-    async (file) => {
-      const countFunctions = async (): Promise<number> => {
-        const result = await pool.query<{ n: string }>(
-          `SELECT count(*)::text AS n
+  it.each(BROKEN_FILES)('%s installs cleanly and functions.sql restores behavior', async (file) => {
+    const countFunctions = async (): Promise<number> => {
+      const result = await pool.query<{ n: string }>(
+        `SELECT count(*)::text AS n
            FROM pg_proc
            WHERE pronamespace = 'public'::regnamespace
              AND proname IN (
                'grant_credit', 'admit_job', 'claim_job', 'renew_lease',
                'record_usage', 'finish_job', 'sweep_job'
              )`,
-        );
-        return Number(result.rows[0]?.n);
-      };
+      );
+      return Number(result.rows[0]?.n);
+    };
+    expect(await countFunctions()).toBe(7);
+    try {
+      await applySqlFile(pool, path.join(SQL_DIR, 'broken', file));
+      // Same signature, so the function was replaced and not overloaded.
       expect(await countFunctions()).toBe(7);
-      try {
-        await applySqlFile(pool, path.join(SQL_DIR, 'broken', file));
-        // Same signature, so the function was replaced and not overloaded.
-        expect(await countFunctions()).toBe(7);
-      } finally {
-        await applySqlFile(pool, path.join(SQL_DIR, 'functions.sql'));
-      }
-      expect(await countFunctions()).toBe(7);
-      const { late } = await lateFinisherScenario();
-      expect(late).toEqual({ status: 'stale' });
-    },
-  );
+    } finally {
+      await applySqlFile(pool, path.join(SQL_DIR, 'functions.sql'));
+    }
+    expect(await countFunctions()).toBe(7);
+    const { late } = await lateFinisherScenario();
+    expect(late).toEqual({ status: 'stale' });
+  });
 
   it('every broken file holds exactly one function definition', async () => {
     const { readFile } = await import('node:fs/promises');

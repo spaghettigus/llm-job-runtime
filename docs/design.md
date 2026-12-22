@@ -4,7 +4,7 @@ A user asks for work that needs one or more calls to a language model. Each call
 minutes, and can fail halfway. This repository runs that work so that four things stay true however many requests
 arrive at once and wherever a process dies:
 
-1. No user and no organisation has more jobs running than its cap.
+1. No user and no organization has more jobs running than its cap.
 2. No balance is overspent, and every balance equals the sum of its ledger entries.
 3. Every job ends exactly once.
 4. A user pays once for the attempt that produced the result, and for nothing else.
@@ -46,7 +46,7 @@ wallet row.
 
 1. Take the member's transaction-level advisory lock.
 2. Count the member's unfinished jobs. At the cap: refuse with `member_cap`.
-3. If the member has an organisation, lock its row `FOR NO KEY UPDATE`, count its unfinished jobs, and refuse with
+3. If the member has an organization, lock its row `FOR NO KEY UPDATE`, count its unfinished jobs, and refuse with
    `org_cap` at the cap.
 4. Lock the wallet. If `balance - held < hold_micro`, refuse with `insufficient_balance`. Otherwise raise `held`.
 5. Insert the job as `queued`.
@@ -105,7 +105,7 @@ The worker calls a model through a gateway, which is tested on a virtual clock a
 - **Idle deadline.** The call ends when no content arrives for a set time. Keep-alive pings do not reset it, because a
   stalled server can go on sending them.
 - **One retry budget per job.** Every attempt at every call draws on it, so retries at two layers cannot multiply. A
-  stated `retry-after` is honoured when it fits the budget and ends the call when it does not.
+  stated `retry-after` is honored when it fits the budget and ends the call when it does not.
 - **Circuit breaker, two modes.** Repeated throttling opens it in `pacing` mode: callers wait, then one probe goes
   through. Repeated server errors open it in `refusing` mode: callers fail at once. Waiting out a throttle is useful,
   and waiting on a broken service is not. A call that ended without showing whether the service works, such as one
@@ -120,7 +120,7 @@ reads the tables and checks the four statements at the top.
 
 | Scenario | What it does | What must hold |
 |---|---|---|
-| `cap_race` | Parallel admissions, once from one member with no organisation and once from many members of one | Running jobs never exceed either cap, and the caps are reached |
+| `cap_race` | Parallel admissions, once from one member with no organization and once from many members of one | Running jobs never exceed either cap, and the caps are reached |
 | `last_dollar` | Admissions and finishing jobs of one member change a nearly empty wallet together | `held <= balance`, and the balance equals the sum of the ledger |
 | `late_usage` | Usage is recorded while the job finishes | Every call ends either charged or absorbed, and the charges add up to the entry |
 | `worker_killed` | `SIGKILL` during a streamed reply | Another worker finishes the job, and it is charged once |
@@ -129,7 +129,7 @@ reads the tables and checks the four statements at the top.
 | `double_delivery` | `finish_job` and `record_usage` are each sent twice in parallel | One charge |
 | `throttle_storm` | The provider answers a burst with 429 | Attempts stay inside every job's budget; the breaker paces |
 
-**Broken on purpose.** `sql/broken/` holds one replacement function per guard: no advisory lock, no organisation
+**Broken on purpose.** `sql/broken/` holds one replacement function per guard: no advisory lock, no organization
 lock, `finish_job` without the wallet lock, `record_usage` without the job lock, `finish_job` without the attempt
 check, `sweep_job` without the re-check. CI installs each and requires the hammer to fail on the scenario named for
 it. A guard whose removal nothing notices is either untested or unnecessary.
@@ -144,4 +144,4 @@ step.
   redelivers a job when a worker dies. The table with `SKIP LOCKED`, leases and attempt numbers stands in for it.
 - Prices, plans and real model names. Costs come from the scripted provider.
 - Refunds, credit that expires, and pooled balances.
-- Fairness between organisations beyond the caps. The queue is first in, first out.
+- Fairness between organizations beyond the caps. The queue is first in, first out.
