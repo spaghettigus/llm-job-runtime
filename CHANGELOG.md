@@ -4,7 +4,7 @@ Each release has a short note in [`docs/notes/`](docs/notes/) on what was learne
 
 ## Unreleased
 
-- The README opens with what breaks when a lock is removed, and says how AI agents were used. American spelling.
+- The README opens with what breaks when a lock is removed. American spelling.
 
 ## 0.1.0 (2026-12-21)
 
