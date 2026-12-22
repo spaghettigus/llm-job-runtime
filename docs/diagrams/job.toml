@@ -4,19 +4,19 @@ title = "What happens to one job"
 [[step]]
 name = "Ask"
 color = "blue"
-text = "Is the user under their limit, and can they afford it? If so, the likely cost is set aside. If not, nothing is spent."
+text = "If the user is under their limit and can afford it, the likely cost is set aside. If not, nothing is spent."
 code = "admit_job"
 
 [[step]]
 name = "Wait in line"
 color = "violet"
-text = "The job waits in PostgreSQL, so a restart can’t lose it. The oldest job goes first."
+text = "The job is saved in PostgreSQL, so a restart can’t lose it. Workers take the oldest job first."
 code = "claim_job"
 
 [[step]]
 name = "Run"
 color = "rose"
-text = "A worker calls the AI model and writes down what each call cost."
+text = "A worker calls the AI model and records what each finished call cost."
 code = "record_usage"
 
 [[step]]

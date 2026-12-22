@@ -1,4 +1,4 @@
-"""Draws the diagrams in this folder in the RPGLMS theme.
+"""Draws the diagrams in this folder, in the style of my learning platform.
 
 Each .toml file here holds the words of one diagram. To change one, edit its .toml and run:
 
@@ -92,8 +92,11 @@ def measure(text: str, face: str, size: float) -> float:
 def wrap(text: str, face: str, size: float, width: float) -> list[str]:
     """Lines that fit the width. A last line of a word or two takes some from the lines above it."""
     lines = fill(text, face, size, width)
+    longest = max(measure(word, face, size) for word in text.split())
     for part in range(98, 60, -2):
         if len(lines) == 1 or measure(lines[-1], face, size) >= width * 0.3:
+            break
+        if longest > width * part / 100:
             break
         tighter = fill(text, face, size, width * part / 100)
         if len(tighter) > len(lines):
@@ -174,7 +177,7 @@ class Picture:
         self.box(x, y, width, height, 'class="card"')
         self.box(x, y, width, s["strip"], f'fill="{STRIPS[step["color"]]}"')
         self.box(x, y, width, height, 'class="line"')
-        self.box(x, y + s["strip"], width, 0.01, 'class="line"')
+        self.parts.append(f'<path d="M{x:.1f} {y + s["strip"]:.1f}h{width:.1f}" class="line"/>')
         left = x + 14
         if number is not None:
             size = s["strip"] + 6
@@ -279,6 +282,8 @@ def place(page: Path, name: str, spec: dict) -> str:
     before, found, rest = page.read_text().partition(start)
     if not found:
         raise SystemExit(f"{page} has no '{start}' line")
+    if end not in rest:
+        raise SystemExit(f"{page} has no '{end}' line after '{start}'")
     folder = Path(os.path.relpath(HERE, page.parent)).as_posix()
     tag = (
         f'\n<picture>\n  <source media="(max-width: 700px)" srcset="{folder}/{name}-narrow.svg">\n'

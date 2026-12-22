@@ -9,7 +9,7 @@
   `--input-estimate-micro`.
 - Fixed: a stream that says it's done before it sends its usage is now a retryable error, so a call can't succeed at zero
   cost.
-- Fixed: the worker keeps polling after a database error. It used to exit as if the queue were empty.
+- Fixed: with `--exit-when-idle`, a database error made the worker exit as if the queue were empty. It keeps polling now.
 - Corrected: the docs said a job has one retry budget. Each claim of a job gets its own, and a new
   test pins that.
 - CI posts the hammer's results, and what each broken copy changes, in its Job Summary.

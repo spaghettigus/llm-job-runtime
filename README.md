@@ -13,8 +13,9 @@ makes sure that:
 - the user pays once, for the run that finished
 - a call that stalls is cut off and tried again
 
-To test it, I break it. The repo keeps six copies of its own database code, each with one safety check taken out, and
-the build fails unless the tests catch all six. With one lock gone, a limit of 3 jobs let in 15 or 16.
+To test it, I took the safety checks out one at a time. The repo keeps six broken copies of its own database code, each
+missing one check, and the build fails unless the tests catch all six. With one lock gone, a limit of 3 jobs let in 15
+or 16.
 
 The database code is PostgreSQL, the workers are TypeScript, and the stress tests are Python.
 
@@ -23,11 +24,11 @@ Dillon Augustus Simmons, Ed.D.
 <!-- diagram: job -->
 <picture>
   <source media="(max-width: 700px)" srcset="docs/diagrams/job-narrow.svg">
-  <img src="docs/diagrams/job-wide.svg" width="100%" alt="What happens to one job. 1. Ask: Is the user under their limit, and can they afford it? If so, the likely cost is set aside. If not, nothing is spent. 2. Wait in line: The job waits in PostgreSQL, so a restart can’t lose it. The oldest job goes first. 3. Run: A worker calls the AI model and writes down what each call cost. 4. Pay once: The user pays for the run that finished. Whatever was set aside and not used goes back. If a worker dies partway: Another worker picks up the job and starts it again. If every try fails, the job is marked failed and the user pays nothing.">
+  <img src="docs/diagrams/job-wide.svg" width="100%" alt="What happens to one job. 1. Ask: If the user is under their limit and can afford it, the likely cost is set aside. If not, nothing is spent. 2. Wait in line: The job is saved in PostgreSQL, so a restart can’t lose it. Workers take the oldest job first. 3. Run: A worker calls the AI model and records what each finished call cost. 4. Pay once: The user pays for the run that finished. Whatever was set aside and not used goes back. If a worker dies partway: Another worker picks up the job and starts it again. If every try fails, the job is marked failed and the user pays nothing.">
 </picture>
 <!-- end diagram -->
 
-The small gray names are the database functions that do each step.
+The small gray names are the database functions behind each step.
 
 ## How I know it works
 
@@ -39,14 +40,16 @@ money still adds up. I call it the hammer. It has eight tests.
 - With one safety check taken out, the hammer catches all six broken copies 20 times out of 20. That's 120 runs in
   7.7 seconds.
 
-| What I took out | What went wrong | Caught by |
-|---|---|---|
-| [The user's lock](sql/broken/admit_no_advisory_lock.sql) | A limit of 3 let in 15–16 | `cap_race` |
-| [The organization's lock](sql/broken/admit_no_org_lock.sql) | A limit of 4 let in 7–8 | `cap_race` |
-| [The wallet lock](sql/broken/finish_no_wallet_lock.sql) | It did the math on an old balance, and the database refused to save it | `last_dollar` |
-| [The job lock](sql/broken/usage_no_job_lock.sql) | Some calls were never accounted for | `late_usage` |
-| [The check on which try this is](sql/broken/finish_no_attempt_check.sql) | A worker that came back late overwrote the newer try | `late_finisher` |
-| [The cleanup's lock](sql/broken/sweep_no_recheck.sql) | The same held credit was given back twice | `sweep_race` |
+| What I took out | What went wrong |
+|---|---|
+| [The user's lock](sql/broken/admit_no_advisory_lock.sql) | A limit of 3 let in 15–16 |
+| [The organization's lock](sql/broken/admit_no_org_lock.sql) | A limit of 4 let in 7–8 |
+| [The wallet lock](sql/broken/finish_no_wallet_lock.sql) | It did the math on an old balance, and the database refused to save it |
+| [The job lock](sql/broken/usage_no_job_lock.sql) | Some calls were never accounted for |
+| [The check on which try this is](sql/broken/finish_no_attempt_check.sql) | A worker that came back late overwrote the newer try |
+| [The cleanup's lock](sql/broken/sweep_no_recheck.sql) | The same held credit was given back twice |
+
+The spec lists [which test catches which copy](spec/ledger-and-dispatch.md#5-broken-on-purpose-variants-sqlbroken).
 
 Every [`ci` run](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml?query=branch%3Amain) posts new
 results in its Job Summary. GitHub only shows those if you're signed in.
@@ -86,18 +89,18 @@ RPGLMS handles it the same way.
 ### Retries
 
 All the calls a worker makes for a job share one budget. If the job is claimed again, the new
-claim starts a new one, so the most a job can send is the budget times its claims. When the provider says to slow down,
-calls wait and go through one at a time until it recovers. When it's failing, calls are refused for a moment so that
-nobody waits on something that's down.
+claim starts a new one, so the most a job can send is the budget times its claims. When the provider keeps saying to
+slow down, calls wait while one goes through as a test, and if that one works the rest follow. When the provider keeps
+failing, calls are refused for a moment, so nobody waits on something that's down.
 
 The details are in [the design notes](docs/design.md) and the specs for the [ledger](spec/ledger-and-dispatch.md) and
 the [gateway](spec/gateway.md).
 
 ## Three decisions you might question
 
-It refuses the stricter isolation levels. `REPEATABLE READ` sounds safer than `READ COMMITTED`. But it takes its
-snapshot before it waits for the lock, so it misses whatever was saved during the wait. `admit_job`, `finish_job` and
-`sweep_job` won't run under it.
+It insists on PostgreSQL's default isolation level, `READ COMMITTED`. The next level up, `REPEATABLE READ`, sounds
+safer. But it takes its snapshot before it waits for the lock, so it misses whatever was saved during the wait.
+`admit_job`, `finish_job` and `sweep_job` won't run under it.
 
 Recording the same call twice is fine, unless the numbers differ. If the job, try and cost match, the second one is
 ignored. If they don't, it's an error, because dropping it quietly would lose track of money.
