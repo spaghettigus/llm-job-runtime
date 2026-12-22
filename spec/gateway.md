@@ -154,6 +154,7 @@ implementation) as one JSON object per line:
   "inputTokens": 100,
   "outputTokens": 40,
   "costMicro": 2500,
+  "estimatedCostMicro": null,
   "outcome": "ok"
 }
 ```
@@ -161,6 +162,12 @@ implementation) as one JSON object per line:
 Valid `outcome` values:
 `ok`, `rate_limited`, `server_error`, `stream_truncated`, `idle_timeout`, `client_error`,
 `job_deadline`, `aborted`, `breaker_refused`.
+
+`estimatedCostMicro` is set only when a call was sent and ended before the provider said what it cost: the gateway or
+its caller cut it off, the stream was truncated, or a `200` reply was unusable. It is
+`estimateInputCostMicro(prompt)`, a guess at the input alone, because nobody knows how much output was written. It is
+`null` for a priced call, for a refusal (`429`, `5xx`, other `4xx`, `breaker_refused`), and when the gateway has no
+estimator. It never reaches the ledger, so nobody is charged for it.
 
 Note: `costMicro` is serialized as an integer JSON number (or exact integer in JSON) and `breaker`
 state is NEVER a field on `call_attempt`.
@@ -210,7 +217,7 @@ state is NEVER a field on `call_attempt`.
     `stale`, aborts the active gateway call immediately.
   - Calls the model through `ModelGateway` with one `RetryBudget` per claim and one shared `CircuitBreaker`.
   - Records usage via `RuntimeStore.recordUsage` for each completed call response (a call that was cut off
-    has no known cost: its record says 0 and no usage row is written) (using
+    has no known cost, so it gets no usage row, and its log line carries an estimate) (using
     `callId = job-${jobId}-a${attempt}-c${callIndex}`), even if the lease expired meanwhile, then
     finishes the job via `RuntimeStore.finishJob`.
   - First `SIGTERM`/`SIGINT` stops claiming and drains in-flight jobs; a second signal aborts them.

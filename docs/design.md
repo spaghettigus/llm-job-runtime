@@ -115,8 +115,8 @@ The worker calls a model through a gateway, which is tested on a virtual clock a
   instead of waiting on something that may be down. A call that ended without showing whether the service works, such as one
   cut by the job's own deadline, moves the breaker in neither direction.
 - **Records.** One JSON line per attempt (job, call, attempt, latency, time to first content, tokens, cost, outcome),
-  and a separate line when the breaker changes state. A stream that is cut off has not sent its cost yet, so its line says
-  0 and no usage row is written.
+  and a separate line when the breaker changes state. A stream that is cut off has not sent its cost yet, so its line
+  carries an estimate of the input cost, marked as one. No usage row is written, so the user is not charged for it.
 
 ## How it is checked
 

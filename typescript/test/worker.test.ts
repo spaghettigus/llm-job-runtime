@@ -107,6 +107,7 @@ function build(
     pacingCooldownMs?: number;
     errorThreshold?: number;
     refusingCooldownMs?: number;
+    estimateInputCostMicro?: (prompt: string) => bigint;
   } = {},
 ): Built {
   const clock = new RealClock();
@@ -125,6 +126,7 @@ function build(
     breaker,
     sink,
     idleTimeoutMs: gateway.idleTimeoutMs,
+    estimateInputCostMicro: gateway.estimateInputCostMicro,
   });
   const worker = new Worker({
     store,
@@ -356,25 +358,25 @@ describe('Worker', () => {
     expect(await store.getJob(jobId as bigint)).toMatchObject({ failure: 'lease_expired' });
   });
 
-  it('logs a cut-off stream at cost 0 and records no usage for it', async () => {
+  it('logs a guess for a stream that was cut off, and never charges it to the user', async () => {
     await seed(1);
     provider.enqueue(
       { kind: 'stall', chunks: ['half an answer'], keepAliveEveryMs: 10 },
       { kind: 'truncate', chunks: ['half again'] },
       { kind: 'stream', chunks: ['done'], costMicro: 700n },
     );
-    const { worker, sink } = build({}, { idleTimeoutMs: 100 });
+    const { worker, sink } = build({}, { idleTimeoutMs: 100, estimateInputCostMicro: () => 40n });
 
     await worker.run();
 
     const attempts = sink.lines
-      .map((line) => JSON.parse(line) as { type: string; outcome: string; costMicro: number })
-      .filter((line) => line.type === 'call_attempt')
-      .map((line) => [line.outcome, line.costMicro]);
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line['type'] === 'call_attempt')
+      .map((line) => [line['outcome'], line['costMicro'], line['estimatedCostMicro']]);
     expect(attempts).toEqual([
-      ['idle_timeout', 0],
-      ['stream_truncated', 0],
-      ['ok', 700],
+      ['idle_timeout', 0, 40],
+      ['stream_truncated', 0, 40],
+      ['ok', 700, null],
     ]);
     expect(await usageRows()).toEqual([
       expect.objectContaining({ cost_micro: '700', charged_micro: '700' }),

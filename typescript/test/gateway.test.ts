@@ -188,6 +188,7 @@ function rig(
     fallback?: Behavior;
     idleTimeoutMs?: number;
     stream?: boolean;
+    estimateInputCostMicro?: ((prompt: string) => bigint) | undefined;
     throttleThreshold?: number;
     errorThreshold?: number;
   } = {},
@@ -208,6 +209,7 @@ function rig(
     sink,
     idleTimeoutMs: options.idleTimeoutMs ?? 5000,
     stream: options.stream,
+    estimateInputCostMicro: options.estimateInputCostMicro,
   });
   const budget = (config: Partial<RetryBudgetConfig> = {}): RetryBudget =>
     new RetryBudget({ maxAttempts: 4, baseBackoffMs: 100, maxBackoffMs: 2000, ...config }, clock);
@@ -1131,6 +1133,63 @@ describe('circuit breaker through the gateway', () => {
 
 // ---------------------------------------------------------------------------------------------
 
+describe('the cost of a call the provider never priced', () => {
+  const estimateInputCostMicro = (prompt: string): bigint => BigInt(prompt.length) * 10n;
+  const cost = async (
+    behavior: (clock: VirtualClock) => Behavior,
+    options: { estimate?: boolean; call?: Partial<GatewayCall>; deadlineMs?: number } = {},
+  ): Promise<unknown[]> => {
+    const r = rig((clock) => [behavior(clock)], {
+      idleTimeoutMs: 1000,
+      estimateInputCostMicro: options.estimate === false ? undefined : estimateInputCostMicro,
+    });
+    const budget = r.budget({
+      maxAttempts: 1,
+      jobDeadlineMs: options.deadlineMs === undefined ? undefined : T0 + options.deadlineMs,
+    });
+    await drive(r.clock, r.gateway.call(callOf(budget, options.call)));
+    return attempts(r.sink).map((a) => [a['outcome'], a['costMicro'], a['estimatedCostMicro']]);
+  };
+
+  it('is a guess at the input when the call was sent and then cut off', async () => {
+    // "hello" is five characters, at 10 each.
+    expect(await cost(() => hang)).toEqual([['idle_timeout', 0, 50]]);
+    expect(await cost((clock) => stall(clock, ': ping\n\n', 100, [[0, delta('hi')]]))).toEqual([
+      ['idle_timeout', 0, 50],
+    ]);
+    expect(await cost((clock) => stream(clock, [[0, delta('hi')]]))).toEqual([
+      ['stream_truncated', 0, 50],
+    ]);
+    expect(await cost(() => hang, { deadlineMs: 500 })).toEqual([['job_deadline', 0, 50]]);
+    // Finished, but never said what it cost.
+    expect(await cost((clock) => stream(clock, [[0, done()]]))).toEqual([['server_error', 0, 50]]);
+  });
+
+  it('is a guess when the caller hangs up after the call was sent', async () => {
+    const controller = new AbortController();
+    const behavior = (clock: VirtualClock): Behavior => {
+      clock.setTimeout(() => controller.abort(), 200);
+      return hang;
+    };
+    expect(await cost(behavior, { call: { signal: controller.signal } })).toEqual([
+      ['aborted', 0, 50],
+    ]);
+  });
+
+  it('is null when the provider gave a cost or refused the call', async () => {
+    expect(await cost((clock) => okStream(clock))).toEqual([['ok', 2500, null]]);
+    expect(await cost(() => status(429))).toEqual([['rate_limited', 0, null]]);
+    expect(await cost(() => status(503))).toEqual([['server_error', 0, null]]);
+    expect(await cost(() => status(400))).toEqual([['client_error', 0, null]]);
+  });
+
+  it('is null when the gateway has no estimator', async () => {
+    expect(await cost(() => hang, { estimate: false })).toEqual([['idle_timeout', 0, null]]);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+
 describe('JSONL telemetry', () => {
   it('writes one JSON line per attempt and per transition, with exact integer costs', async () => {
     const r = rig((clock) => [
@@ -1169,6 +1228,7 @@ describe('JSONL telemetry', () => {
           'attempt',
           'callId',
           'costMicro',
+          'estimatedCostMicro',
           'inputTokens',
           'jobId',
           'latencyMs',
@@ -1235,6 +1295,7 @@ describe('JSONL telemetry', () => {
         inputTokens: 0,
         outputTokens: 0,
         costMicro: 0n,
+        estimatedCostMicro: null,
         outcome: 'ok',
       }),
     ).toContain('"ttfcMs":null,"inputTokens":0,"outputTokens":0,"costMicro":0,');
