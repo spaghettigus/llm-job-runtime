@@ -2,15 +2,18 @@
 
 0.1.0 has [a note](docs/notes/0.1-catching-concurrency-faults.md) on what went wrong while I was building it.
 
-## 0.1.1 (2026-12-22)
+## 0.2.0 (2026-12-22)
 
+- Added: when a call is cut off before the provider says what it cost, the log keeps an estimate of its input cost in
+  `estimatedCostMicro`. The user isn't charged for it. Give the gateway an `estimateInputCostMicro`, or the worker
+  `--input-estimate-micro`.
 - Fixed: a stream that says it's done before it sends its usage is now a retryable error, so a call can't succeed at zero
   cost.
 - Fixed: the worker keeps polling after a database error. It used to exit as if the queue were empty.
-- Corrected: the docs said a job has one retry budget. Each claim of a job gets its own. A new test pins that, and another
-  pins what is recorded for a stream that's cut off.
+- Corrected: the docs said a job has one retry budget. Each claim of a job gets its own, and a new
+  test pins that.
 - CI posts the hammer's results, and what each broken copy changes, in its Job Summary.
-- A shorter README. The full results and benchmark tables are now in [`docs/design.md`](docs/design.md). American
+- A new README, with a diagram that fits a phone (`docs/diagrams/`). The full results and benchmark tables are now in [`docs/design.md`](docs/design.md). American
   spelling.
 
 ## 0.1.0 (2026-12-21)
