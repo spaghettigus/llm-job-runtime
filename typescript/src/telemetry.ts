@@ -25,7 +25,13 @@ export interface CallAttemptRecord {
   ttfcMs: number | null;
   inputTokens: number;
   outputTokens: number;
+  /** What the provider said the call cost. 0 when it never said. */
   costMicro: bigint;
+  /**
+   * A guess at the input cost of a call that was cut off, or answered, and never given a price.
+   * Null for every other call, and when the gateway has no estimator. Nobody is charged for it.
+   */
+  estimatedCostMicro: bigint | null;
   outcome: CallOutcome;
 }
 

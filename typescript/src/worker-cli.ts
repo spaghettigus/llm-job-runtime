@@ -14,7 +14,8 @@ const USAGE = `usage: worker-cli --provider-url <url> [options]
   --provider-url <url>        model provider base URL (required)
   --lease-ms <int>            job lease length (default 3000)
   --idle-timeout-ms <int>     abort a call after this long without content (default 5000)
-  --max-attempts-per-job <n>  provider attempts one job may make (default 4)
+  --input-estimate-micro <n>  log this as the input cost of a call that was cut off (default: none)
+  --max-attempts-per-job <n>  provider attempts per claim of a job (default 4)
   --job-timeout-ms <int>      deadline for one job attempt (default: none)
   --throttle-threshold <n>    consecutive 429s that open the breaker in pacing mode (default 3)
   --error-threshold <n>       consecutive server failures that open it in refusing mode (default 3)
@@ -35,6 +36,7 @@ const OPTIONS = {
   'provider-url': { type: 'string' },
   'lease-ms': { type: 'string' },
   'idle-timeout-ms': { type: 'string' },
+  'input-estimate-micro': { type: 'string' },
   'max-attempts-per-job': { type: 'string' },
   'job-timeout-ms': { type: 'string' },
   'throttle-threshold': { type: 'string' },
@@ -89,6 +91,7 @@ async function main(): Promise<number> {
   const pacingCooldownMs = integer(values, 'pacing-cooldown-ms', 0);
   const refusingCooldownMs = integer(values, 'refusing-cooldown-ms', 0);
   const idleTimeoutMs = integer(values, 'idle-timeout-ms', 1);
+  const inputEstimateMicro = integer(values, 'input-estimate-micro', 0);
   const leaseMs = integer(values, 'lease-ms', 1);
   const maxAttemptsPerJob = integer(values, 'max-attempts-per-job', 1);
   const jobTimeoutMs = integer(values, 'job-timeout-ms', 1);
@@ -116,6 +119,9 @@ async function main(): Promise<number> {
     breaker,
     sink,
     idleTimeoutMs,
+    // The scripted provider's prices are made up, so a flat guess does. A real one would count tokens.
+    estimateInputCostMicro:
+      inputEstimateMicro === undefined ? undefined : () => BigInt(inputEstimateMicro),
   });
   const store = new RuntimeStore(createPool(databaseUrl));
   const worker = new Worker({

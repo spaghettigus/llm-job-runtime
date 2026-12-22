@@ -13,7 +13,7 @@ export interface WorkerOptions {
   clock?: Clock | undefined;
   /** How long a claim or renewal keeps a job. Default 3000. */
   leaseMs?: number | undefined;
-  /** Provider attempts one job may make, across all of its calls. Default 4. */
+  /** Provider attempts one claim of a job may make, across all of its calls. Default 4. */
   maxAttemptsPerJob?: number | undefined;
   /** Optional deadline for one job attempt, counted from its claim. */
   jobTimeoutMs?: number | undefined;
@@ -55,7 +55,7 @@ export interface WorkerStats {
 
 /**
  * Claims jobs and runs each one through the gateway:
- * claim, renew the lease while the job runs, call the model with one retry budget for the whole job,
+ * claim, renew the lease while the job runs, call the model with one retry budget for the whole claim,
  * record the usage of every call, finish.
  *
  * Failures that say something about the job fail it. A call the breaker refuses, a worker that is

@@ -107,6 +107,7 @@ function build(
     pacingCooldownMs?: number;
     errorThreshold?: number;
     refusingCooldownMs?: number;
+    estimateInputCostMicro?: (prompt: string) => bigint;
   } = {},
 ): Built {
   const clock = new RealClock();
@@ -125,6 +126,7 @@ function build(
     breaker,
     sink,
     idleTimeoutMs: gateway.idleTimeoutMs,
+    estimateInputCostMicro: gateway.estimateInputCostMicro,
   });
   const worker = new Worker({
     store,
@@ -327,6 +329,58 @@ describe('Worker', () => {
     expect(provider.requestCount).toBe(1);
     expect(breaker.state).toBe('open_refusing');
     expect(await store.getJob(jobId as bigint)).toMatchObject({ state: 'running', attempt: 1 });
+  });
+
+  it('gives each claim a new retry budget, so a job can send more than one budget allows', async () => {
+    const [jobId] = await seed(1, 3);
+    provider.setHandler(() => ({ kind: 'status', status: 503 }));
+    const { worker, sink } = build(
+      { maxAttemptsPerJob: 4, leaseMs: 400, exitWhenIdle: false },
+      // Longer than the 20 ms backoff and shorter than the lease, so every claim after the first gets
+      // exactly one try.
+      { errorThreshold: 3, refusingCooldownMs: 200 },
+    );
+
+    const running = worker.run();
+    while ((await store.getJob(jobId as bigint))?.state !== 'failed') {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    worker.stop();
+    await running;
+
+    const claims = sink.lines
+      .map((line) => JSON.parse(line) as { type: string; attempt: number; outcome: string })
+      .filter((line) => line.type === 'call_attempt' && line.outcome !== 'breaker_refused')
+      .map((line) => line.attempt);
+    // Three failures open the breaker, which refuses the fourth try. Each later claim gets its probe.
+    expect(claims).toEqual([1, 1, 1, 2, 3]);
+    expect(provider.requestCount).toBe(5);
+    expect(await store.getJob(jobId as bigint)).toMatchObject({ failure: 'lease_expired' });
+  });
+
+  it('logs a guess for a stream that was cut off, and never charges it to the user', async () => {
+    await seed(1);
+    provider.enqueue(
+      { kind: 'stall', chunks: ['half an answer'], keepAliveEveryMs: 10 },
+      { kind: 'truncate', chunks: ['half again'] },
+      { kind: 'stream', chunks: ['done'], costMicro: 700n },
+    );
+    const { worker, sink } = build({}, { idleTimeoutMs: 100, estimateInputCostMicro: () => 40n });
+
+    await worker.run();
+
+    const attempts = sink.lines
+      .map((line) => JSON.parse(line) as Record<string, unknown>)
+      .filter((line) => line['type'] === 'call_attempt')
+      .map((line) => [line['outcome'], line['costMicro'], line['estimatedCostMicro']]);
+    expect(attempts).toEqual([
+      ['idle_timeout', 0, 40],
+      ['stream_truncated', 0, 40],
+      ['ok', 700, null],
+    ]);
+    expect(await usageRows()).toEqual([
+      expect.objectContaining({ cost_micro: '700', charged_micro: '700' }),
+    ]);
   });
 
   it('shares one circuit breaker between concurrent jobs', async () => {

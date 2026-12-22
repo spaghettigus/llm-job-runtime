@@ -26,11 +26,18 @@ typescript:
 
 # Format check, lint, strict types, Hypothesis model test, and hammer/broken pytest suite.
 python: _build-ts
+    python3 docs/diagrams/draw.py --check
     cd python && uv sync --quiet
     cd python && uv run ruff format --check .
     cd python && uv run ruff check .
     cd python && uv run mypy --strict src tests
+    cd python && uv run ruff check --config pyproject.toml ../docs/diagrams
+    cd python && uv run ruff format --check --config pyproject.toml ../docs/diagrams
     ./scripts/with-pg.sh sh -c 'cd python && uv run pytest -q'
+
+# Redraw the diagrams from their .toml files and update the pages that show them.
+diagrams:
+    python3 docs/diagrams/draw.py
 
 # Run all eight concurrency and fault-injection scenarios (`just hammer 20` for 20 runs).
 hammer runs="1": _build-ts

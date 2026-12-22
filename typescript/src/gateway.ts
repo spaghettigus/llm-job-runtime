@@ -68,6 +68,11 @@ export interface ModelGatewayOptions {
   idleTimeoutMs?: number | undefined;
   /** Ask for `text/event-stream` (default) or for a single JSON document. */
   stream?: boolean | undefined;
+  /**
+   * Guesses what a prompt's input costs, for calls that end before the provider says. Output can't be
+   * guessed, because nobody knows how much was written. Without this, the log says null.
+   */
+  estimateInputCostMicro?: ((prompt: string) => bigint) | undefined;
 }
 
 export interface GatewayCall {
@@ -76,7 +81,7 @@ export interface GatewayCall {
   attempt: number;
   callId: string;
   prompt: string;
-  /** One budget for the whole job; pass the same instance to every call of the job. */
+  /** One budget for the whole claim; pass the same instance to every call made under it. */
   budget: RetryBudget;
   signal?: AbortSignal | undefined;
 }
@@ -114,6 +119,15 @@ interface Exchange {
 interface AttemptResult extends Exchange {
   ttfcMs: number | null;
   latencyMs: number;
+  /** The call may have cost money, and the provider never said how much. */
+  costUnknown: boolean;
+}
+
+/** What `exchange` reports while it runs. */
+interface Progress {
+  /** The provider answered 200, so it has started work that it may bill for. */
+  answered: () => void;
+  content: (ms: number) => void;
 }
 
 const RETRYABLE: ReadonlySet<CallOutcome> = new Set([
@@ -152,7 +166,7 @@ async function readText(body: ByteSource): Promise<string> {
 }
 
 /**
- * Calls the model with streaming, an idle deadline, the job's retry budget and the circuit breaker.
+ * Calls the model with streaming, an idle deadline, the claim's retry budget and the circuit breaker.
  * Every provider attempt writes one `call_attempt` record; an attempt the breaker refuses writes a
  * `breaker_refused` record and takes nothing from the budget.
  */
@@ -163,6 +177,7 @@ export class ModelGateway {
   private readonly sink: RecordSink;
   private readonly idleTimeoutMs: number;
   private readonly stream: boolean;
+  private readonly estimateInputCostMicro: ((prompt: string) => bigint) | undefined;
 
   constructor(options: ModelGatewayOptions) {
     this.transport = options.transport;
@@ -170,6 +185,7 @@ export class ModelGateway {
     this.sink = options.sink;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 5000;
     this.stream = options.stream ?? true;
+    this.estimateInputCostMicro = options.estimateInputCostMicro;
     this.breaker =
       options.breaker ?? new CircuitBreaker({ clock: options.clock, sink: options.sink });
   }
@@ -203,7 +219,12 @@ export class ModelGateway {
         signal,
       });
       if (admission.kind === 'refused') {
-        this.emitAttempt(call, { outcome: 'breaker_refused', latencyMs: 0, ttfcMs: null });
+        this.emitAttempt(call, {
+          outcome: 'breaker_refused',
+          latencyMs: 0,
+          ttfcMs: null,
+          costUnknown: false,
+        });
         return stop('breaker_refused', 'the circuit breaker is refusing calls');
       }
       if (admission.kind === 'job_deadline') {
@@ -260,7 +281,7 @@ export class ModelGateway {
 
   private emitAttempt(
     call: GatewayCall,
-    result: { outcome: CallOutcome; latencyMs: number; ttfcMs: number | null } & {
+    result: Pick<AttemptResult, 'outcome' | 'latencyMs' | 'ttfcMs' | 'costUnknown'> & {
       response?: ModelResponse | undefined;
     },
   ): void {
@@ -275,6 +296,9 @@ export class ModelGateway {
       inputTokens: result.response?.inputTokens ?? 0,
       outputTokens: result.response?.outputTokens ?? 0,
       costMicro: result.response?.costMicro ?? 0n,
+      estimatedCostMicro: result.costUnknown
+        ? (this.estimateInputCostMicro?.(call.prompt) ?? null)
+        : null,
       outcome: result.outcome,
     };
     emitRecord(this.sink, record);
@@ -285,6 +309,8 @@ export class ModelGateway {
     const { clock } = this;
     const { signal, budget } = call;
     const startMs = clock.now();
+    // False when the caller hung up in the instant between being let through and sending.
+    const sent = signal?.aborted !== true;
     const controller = new AbortController();
 
     let cut: Cut | null = null;
@@ -319,10 +345,14 @@ export class ModelGateway {
         : clock.setTimeout(() => trigger('job_deadline'), budget.jobDeadlineMs - startMs);
 
     let ttfcMs: number | null = null;
+    let answered = false;
     const finish = (exchange: Exchange): AttemptResult => ({
       ...exchange,
       ttfcMs,
       latencyMs: clock.now() - startMs,
+      // A 429 or a 5xx is a refusal and costs nothing. A call we hang up on may have started. A
+      // connection that failed before any answer may never have arrived, so it isn't guessed at.
+      costUnknown: exchange.outcome !== 'ok' && sent && (answered || cut !== null),
     });
 
     armIdle();
@@ -330,8 +360,13 @@ export class ModelGateway {
       trigger('aborted');
     }
     try {
-      const work = this.exchange(call, controller.signal, startMs, armIdle, (ms) => {
-        ttfcMs ??= ms;
+      const work = this.exchange(call, controller.signal, startMs, armIdle, {
+        answered: () => {
+          answered = true;
+        },
+        content: (ms) => {
+          ttfcMs ??= ms;
+        },
       });
       work.catch(() => undefined);
       return finish(await Promise.race([work, cutPromise]));
@@ -357,7 +392,7 @@ export class ModelGateway {
     signal: AbortSignal,
     startMs: number,
     armIdle: () => void,
-    markFirstContent: (ms: number) => void,
+    progress: Progress,
   ): Promise<Exchange> {
     const response = await this.transport.send({
       jobId: call.jobId,
@@ -378,6 +413,7 @@ export class ModelGateway {
     if (status !== 200) {
       return failed('client_error', `provider answered ${status}`);
     }
+    progress.answered();
     if (response.body === null) {
       return failed('server_error', 'provider sent no body');
     }
@@ -387,7 +423,7 @@ export class ModelGateway {
       const parsed = await parseSseStream(response.body, {
         onContentDelta: (text) => {
           if (text.length > 0) {
-            markFirstContent(this.clock.now() - startMs);
+            progress.content(this.clock.now() - startMs);
             armIdle();
           }
         },
@@ -406,7 +442,7 @@ export class ModelGateway {
         return failed('server_error', `malformed JSON reply: ${message}`);
       }
       if (reply.text.length > 0) {
-        markFirstContent(this.clock.now() - startMs);
+        progress.content(this.clock.now() - startMs);
       }
       return { outcome: 'ok', response: reply, retryAfterMs: undefined, message: 'ok' };
     }

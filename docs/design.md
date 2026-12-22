@@ -30,7 +30,8 @@ costs have `CHECK (… >= 0)`, and the attempt limit is at least 1, because a li
 nothing may claim and nothing sweeps.
 
 A `UNIQUE (job_id) WHERE kind = 'charge'` index makes a second charge for a job impossible even if the code above it
-is wrong. The hammer therefore checks the total charged as well, because an index that hides a bug is still a bug.
+is wrong. The hammer checks the total charged as well, because the index would block a second charge and
+hide whatever tried to make it.
 
 ## Functions
 
@@ -104,14 +105,18 @@ The worker calls a model through a gateway, which is tested on a virtual clock a
 - **Streaming.** Server-sent events are reassembled into the reply a non-streamed call would have returned.
 - **Idle deadline.** The call ends when no content arrives for a set time. Keep-alive pings do not reset it, because a
   stalled server can go on sending them.
-- **One retry budget per job.** Every attempt at every call draws on it, so retries at two layers cannot multiply. A
-  stated `retry-after` is honored when it fits the budget and ends the call when it does not.
-- **Circuit breaker, two modes.** Repeated throttling opens it in `pacing` mode: callers wait, then one probe goes
-  through. Repeated server errors open it in `refusing` mode: callers fail at once. Waiting out a throttle is useful,
-  and waiting on a broken service is not. A call that ended without showing whether the service works, such as one
+- **One retry budget per claim.** Every attempt at every call a worker makes for a job draws on it, so retries inside
+  the worker cannot multiply. A job that is claimed again starts a new budget, so the most it can send is the budget times
+  `max_attempts`. That takes a worker that died, lost its lease or met an open breaker, because a job that runs out of
+  budget fails and is not claimed again. A stated `retry-after` is honored when it fits the budget and ends the call when
+  it does not.
+- **Circuit breaker, two modes.** Repeated throttling opens it in `pacing` mode: the service is up but busy, so
+  callers wait, then one probe goes through. Repeated server errors open it in `refusing` mode: callers fail at once
+  instead of waiting on something that may be down. A call that ended without showing whether the service works, such as one
   cut by the job's own deadline, moves the breaker in neither direction.
 - **Records.** One JSON line per attempt (job, call, attempt, latency, time to first content, tokens, cost, outcome),
-  and a separate line when the breaker changes state.
+  and a separate line when the breaker changes state. A stream that is cut off has not sent its cost yet, so its line
+  carries an estimate of the input cost, marked as one. No usage row is written, so the user is not charged for it.
 
 ## How it is checked
 
@@ -126,17 +131,54 @@ reads the tables and checks the four statements at the top.
 | `worker_killed` | `SIGKILL` during a streamed reply | Another worker finishes the job, and it is charged once |
 | `late_finisher` | A worker finishes after its lease expired and the job was claimed again | Its write is `stale`; one result, one charge |
 | `sweep_race` | The sweep and a finishing worker reach one job together | One terminal state; the hold is released once |
-| `double_delivery` | `finish_job` and `record_usage` are each sent twice in parallel | One charge |
-| `throttle_storm` | The provider answers a burst with 429 | Attempts stay inside every job's budget; the breaker paces |
+| `double_delivery` | `finish_job` and `record_usage` are each sent six times in parallel | One charge |
+| `throttle_storm` | The provider answers a burst with 429 | Attempts stay inside each claim's budget; the breaker paces |
 
 **Broken on purpose.** `sql/broken/` holds one replacement function per guard: no advisory lock, no organization
 lock, `finish_job` without the wallet lock, `record_usage` without the job lock, `finish_job` without the attempt
 check, `sweep_job` without the re-check. CI installs each and requires the hammer to fail on the scenario named for
-it. A guard whose removal nothing notices is either untested or unnecessary.
+it.
 
 **Model test.** Hypothesis generates sequences of grants, admissions, claims, usage, finishes, lease expiries and
 sweeps, applies them to the database and to a small in-memory model, and compares every balance and state after each
 step.
+
+### Twenty runs in a row
+
+`just hammer 20` on an Apple M5 Max with PostgreSQL 16.13: all eight scenarios passed all 20 times (160 runs in 67.3
+seconds).
+
+| Scenario | What it tests | Typical time |
+| --- | --- | ---: |
+| `cap_race` | 16 concurrent connections racing solo-member (cap 3) and 8-member org (cap 4) admissions | 0.30 s |
+| `last_dollar` | Concurrent `finish_job` (usage > hold) and `admit_job` against a tight wallet | 0.40 s |
+| `late_usage` | `finish_job` racing 8 concurrent `record_usage` connections on one job | 0.36 s |
+| `worker_killed` | Real Node worker killed with `SIGKILL` mid-stream; second worker finishes and charges once | 0.75 s |
+| `late_finisher` | Expired attempt 1 tries to finish after attempt 2 claimed the job | 0.08 s |
+| `sweep_race` | Three `sweep_job` connections racing `finish_job` on an expired max-attempt job with a second active hold | 0.35 s |
+| `double_delivery` | Six parallel `record_usage` calls with one `call_id`, then six parallel `finish_job` calls | 0.14 s |
+| `throttle_storm` | Persistent 429 storm (exact budget cap) and transient 429 burst (`closed → open_pacing → half_open → closed`) | 0.74 s |
+
+### Cost of the admission lock
+
+Measured with `just bench` on an Apple M5 Max (18 logical CPUs, macOS 27.0.1, PostgreSQL 16.13, Python 3.14.7),
+running 800 `admit_job` transactions per row after connection warm-up so every thread count scans the same table
+size.
+
+| Mode | Threads | Ops/sec | p50 (ms) | p95 (ms) | p99 (ms) |
+|---|---:|---:|---:|---:|---:|
+| `independent` (no shared lock) | 1 | 6,943 | 0.12 | 0.28 | 0.40 |
+| `independent` | 4 | 19,021 | 0.18 | 0.35 | 0.41 |
+| `independent` | 8 | 16,411 | 0.41 | 0.89 | 1.62 |
+| `independent` | 16 | 13,673 | 0.93 | 2.49 | 4.04 |
+| `single_member` (shared advisory + wallet lock) | 1 | 7,722 | 0.11 | 0.25 | 0.40 |
+| `single_member` | 4 | 7,580 | 0.44 | 0.85 | 2.07 |
+| `single_member` | 8 | 9,166 | 0.72 | 1.52 | 4.11 |
+| `single_member` | 16 | 8,012 | 1.63 | 3.32 | 10.32 |
+| `single_org` (shared org `FOR NO KEY UPDATE`) | 1 | 6,870 | 0.13 | 0.25 | 0.39 |
+| `single_org` | 4 | 9,883 | 0.35 | 0.75 | 1.01 |
+| `single_org` | 8 | 8,474 | 0.77 | 1.70 | 3.03 |
+| `single_org` | 16 | 8,662 | 1.50 | 4.50 | 5.59 |
 
 ## What this leaves out
 

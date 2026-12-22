@@ -62,13 +62,13 @@ chunks and `\r\n` or `\n` line endings):
 - If the timer fires before the stream completes, the attempt's `AbortController` is aborted and the
   attempt fails with outcome `idle_timeout` (retryable; counts as a server failure for the breaker).
 
-## 4. Per-Job Retry Budget
+## 4. Retry Budget, One per Claim
 
-A single `RetryBudget` instance is shared across all calls of one job attempt:
+A single `RetryBudget` instance is shared across all calls made under one claim of a job:
 
 ```ts
 export interface RetryBudgetConfig {
-  maxAttempts: number; // total provider attempts allowed across the job (>= 1)
+  maxAttempts: number; // total provider attempts allowed under one claim (>= 1)
   jobDeadlineMs?: number; // absolute clock.now() cutoff for the job (optional)
   baseBackoffMs?: number; // default 100
   maxBackoffMs?: number; // default 2000
@@ -77,6 +77,7 @@ export interface RetryBudgetConfig {
 ```
 
 - Every provider attempt consumes 1 unit from `maxAttempts`. No nested layer may bypass the budget.
+- Each claim gets a new budget, so a job makes at most `maxAttempts` × `job.max_attempts` provider attempts.
 - When a retryable error occurs:
   - If `attemptsUsed >= maxAttempts`, fail immediately (no further wait).
   - Compute delay:
@@ -153,6 +154,7 @@ implementation) as one JSON object per line:
   "inputTokens": 100,
   "outputTokens": 40,
   "costMicro": 2500,
+  "estimatedCostMicro": null,
   "outcome": "ok"
 }
 ```
@@ -160,6 +162,14 @@ implementation) as one JSON object per line:
 Valid `outcome` values:
 `ok`, `rate_limited`, `server_error`, `stream_truncated`, `idle_timeout`, `client_error`,
 `job_deadline`, `aborted`, `breaker_refused`.
+
+`estimatedCostMicro` is set in two cases: the gateway or its caller cut off a call that had been sent, or the provider
+answered `200` and the reply ended with no price (a truncated stream, an `error` event, an unusable body). It is
+`estimateInputCostMicro(prompt)`, a guess at the input alone, because nobody knows how much output was written.
+
+It is `null` for a priced call, for a refusal (`429`, `5xx`, other `4xx`, `breaker_refused`), for a connection that
+failed before any answer, for a call that was stopped before it was sent, and when the gateway has no estimator. It
+never reaches the ledger, so nobody is charged for it.
 
 Note: `costMicro` is serialized as an integer JSON number (or exact integer in JSON) and `breaker`
 state is NEVER a field on `call_attempt`.
@@ -207,8 +217,9 @@ state is NEVER a field on `call_attempt`.
     `--exit-when-idle`.
   - Runs a lease renewal timer (`Math.max(10, Math.floor(leaseMs / 3))`); if `renewLease` returns
     `stale`, aborts the active gateway call immediately.
-  - Calls the model through `ModelGateway` with one `RetryBudget` per job and one shared `CircuitBreaker`.
-  - Records usage via `RuntimeStore.recordUsage` for each completed call response (using
+  - Calls the model through `ModelGateway` with one `RetryBudget` per claim and one shared `CircuitBreaker`.
+  - Records usage via `RuntimeStore.recordUsage` for each completed call response (a call that was cut off
+    has no known cost, so it gets no usage row, and its log line carries an estimate) (using
     `callId = job-${jobId}-a${attempt}-c${callIndex}`), even if the lease expired meanwhile, then
     finishes the job via `RuntimeStore.finishJob`.
   - First `SIGTERM`/`SIGINT` stops claiming and drains in-flight jobs; a second signal aborts them.

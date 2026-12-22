@@ -1,0 +1,32 @@
+page = "README.md"
+title = "What happens to one job"
+
+[[step]]
+name = "Ask"
+color = "blue"
+text = "If the user is under their limit and can afford it, the likely cost is set aside. If not, nothing is spent."
+code = "admit_job"
+
+[[step]]
+name = "Wait in line"
+color = "violet"
+text = "The job is saved in PostgreSQL, so a restart can’t lose it. Workers take the oldest job first."
+code = "claim_job"
+
+[[step]]
+name = "Run"
+color = "rose"
+text = "A worker calls the AI model and records what each finished call cost."
+code = "record_usage"
+
+[[step]]
+name = "Pay once"
+color = "gold"
+text = "The user pays for the run that finished. Whatever was set aside and not used goes back."
+code = "finish_job"
+
+[note]
+name = "If a worker dies partway"
+color = "blue"
+text = "Another worker picks up the job and starts it again. If every try fails, the job is marked failed and the user pays nothing."
+code = "claim_job, sweep_job"

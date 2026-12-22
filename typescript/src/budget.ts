@@ -1,7 +1,7 @@
 import type { Clock } from './clock.js';
 
 export interface RetryBudgetConfig {
-  /** Total provider attempts allowed across the whole job (at least 1). */
+  /** Total provider attempts allowed under one claim of a job (at least 1). */
   maxAttempts: number;
   /** Absolute `clock.now()` cutoff for the job. */
   jobDeadlineMs?: number | undefined;
@@ -42,8 +42,9 @@ export function parseRetryAfterMs(
 }
 
 /**
- * The attempts one job may make. A single instance is shared by every call of the job, so a retry
- * at one layer uses up the same allowance as a retry at another and the two cannot multiply.
+ * The attempts a worker may make under one claim of a job. A single instance is shared by every call
+ * it makes, so a retry at one layer uses up the same allowance as a retry at another. A job that is
+ * claimed again gets a new one.
  */
 export class RetryBudget {
   readonly maxAttempts: number;
