@@ -90,14 +90,14 @@ Each file in `sql/broken/` is one function from `sql/functions.sql` with one gua
 the real functions pass, installs each broken copy, requires its scenario to fail in the expected way, and puts the real
 function back (120 / 120 caught in 7.7 seconds).
 
-| Guard removed | What went wrong | Scenario | Caught |
-|---|---|---|---:|
-| [Member lock in `admit_job`](sql/broken/admit_no_advisory_lock.sql) | A limit of 3 let in 15–16 | `cap_race` | 20 / 20 |
-| [Organization lock in `admit_job`](sql/broken/admit_no_org_lock.sql) | A limit of 4 let in 7–8 | `cap_race` | 20 / 20 |
-| [Wallet lock in `finish_job`](sql/broken/finish_no_wallet_lock.sql) | It worked from a stale balance and hit the check that held credit can't exceed it | `last_dollar` | 20 / 20 |
-| [Job lock in `record_usage`](sql/broken/usage_no_job_lock.sql) | Calls on a finished job were neither charged nor absorbed | `late_usage` | 20 / 20 |
-| [Attempt check in `finish_job`](sql/broken/finish_no_attempt_check.sql) | Attempt 1 finished late and overwrote attempt 2 | `late_finisher` | 20 / 20 |
-| [Row lock in `sweep_job`](sql/broken/sweep_no_recheck.sql) | The same hold was released twice | `sweep_race` | 20 / 20 |
+| Guard removed | What went wrong | Caught by |
+|---|---|---|
+| [Member lock in `admit_job`](sql/broken/admit_no_advisory_lock.sql) | A limit of 3 let in 15–16 | `cap_race` |
+| [Organization lock in `admit_job`](sql/broken/admit_no_org_lock.sql) | A limit of 4 let in 7–8 | `cap_race` |
+| [Wallet lock in `finish_job`](sql/broken/finish_no_wallet_lock.sql) | It worked from a stale balance and hit the check that held credit can't exceed it | `last_dollar` |
+| [Job lock in `record_usage`](sql/broken/usage_no_job_lock.sql) | Calls on a finished job were neither charged nor absorbed | `late_usage` |
+| [Attempt check in `finish_job`](sql/broken/finish_no_attempt_check.sql) | Attempt 1 finished late and overwrote attempt 2 | `late_finisher` |
+| [Row lock in `sweep_job`](sql/broken/sweep_no_recheck.sql) | The same hold was released twice | `sweep_race` |
 
 ### Cost of the admission lock
 
