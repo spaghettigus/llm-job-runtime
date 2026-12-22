@@ -145,7 +145,7 @@ Each function runs inside one transaction and assumes `READ COMMITTED` isolation
 ### `renew_lease(p_job_id bigint, p_attempt integer, p_lease interval, p_now timestamptz DEFAULT now()) RETURNS TABLE (status text, lease_until timestamptz)`
 - Raises an exception if `p_lease <= interval '0'`.
 - Locks `job` row `FOR UPDATE` (lock 3).
-- If the job does not exist, or `state <> 'running'`, or `attempt <> p_attempt`:
+- If the job does not exist, or `state <> 'running'`, or `attempt IS DISTINCT FROM p_attempt`:
   returns `('stale', NULL)` and changes nothing.
 - Otherwise updates `lease_until = p_now + p_lease`, `updated_at = p_now`, and returns
   `('ok', new_lease_until)`.

@@ -62,13 +62,13 @@ chunks and `\r\n` or `\n` line endings):
 - If the timer fires before the stream completes, the attempt's `AbortController` is aborted and the
   attempt fails with outcome `idle_timeout` (retryable; counts as a server failure for the breaker).
 
-## 4. Per-Job Retry Budget
+## 4. Retry Budget, One per Claim
 
-A single `RetryBudget` instance is shared across all calls of one job attempt:
+A single `RetryBudget` instance is shared across all calls made under one claim of a job:
 
 ```ts
 export interface RetryBudgetConfig {
-  maxAttempts: number; // total provider attempts allowed across the job (>= 1)
+  maxAttempts: number; // total provider attempts allowed under one claim (>= 1)
   jobDeadlineMs?: number; // absolute clock.now() cutoff for the job (optional)
   baseBackoffMs?: number; // default 100
   maxBackoffMs?: number; // default 2000
@@ -77,6 +77,7 @@ export interface RetryBudgetConfig {
 ```
 
 - Every provider attempt consumes 1 unit from `maxAttempts`. No nested layer may bypass the budget.
+- Each claim gets a new budget, so a job makes at most `maxAttempts` × `job.max_attempts` provider attempts.
 - When a retryable error occurs:
   - If `attemptsUsed >= maxAttempts`, fail immediately (no further wait).
   - Compute delay:
@@ -207,8 +208,9 @@ state is NEVER a field on `call_attempt`.
     `--exit-when-idle`.
   - Runs a lease renewal timer (`Math.max(10, Math.floor(leaseMs / 3))`); if `renewLease` returns
     `stale`, aborts the active gateway call immediately.
-  - Calls the model through `ModelGateway` with one `RetryBudget` per job and one shared `CircuitBreaker`.
-  - Records usage via `RuntimeStore.recordUsage` for each completed call response (using
+  - Calls the model through `ModelGateway` with one `RetryBudget` per claim and one shared `CircuitBreaker`.
+  - Records usage via `RuntimeStore.recordUsage` for each completed call response (a call that was cut off
+    has no known cost: its record says 0 and no usage row is written) (using
     `callId = job-${jobId}-a${attempt}-c${callIndex}`), even if the lease expired meanwhile, then
     finishes the job via `RuntimeStore.finishJob`.
   - First `SIGTERM`/`SIGINT` stops claiming and drains in-flight jobs; a second signal aborts them.

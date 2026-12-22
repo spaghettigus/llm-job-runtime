@@ -76,7 +76,7 @@ export interface GatewayCall {
   attempt: number;
   callId: string;
   prompt: string;
-  /** One budget for the whole job; pass the same instance to every call of the job. */
+  /** One budget for the whole claim; pass the same instance to every call made under it. */
   budget: RetryBudget;
   signal?: AbortSignal | undefined;
 }

@@ -14,7 +14,7 @@ const USAGE = `usage: worker-cli --provider-url <url> [options]
   --provider-url <url>        model provider base URL (required)
   --lease-ms <int>            job lease length (default 3000)
   --idle-timeout-ms <int>     abort a call after this long without content (default 5000)
-  --max-attempts-per-job <n>  provider attempts one job may make (default 4)
+  --max-attempts-per-job <n>  provider attempts per claim of a job (default 4)
   --job-timeout-ms <int>      deadline for one job attempt (default: none)
   --throttle-threshold <n>    consecutive 429s that open the breaker in pacing mode (default 3)
   --error-threshold <n>       consecutive server failures that open it in refusing mode (default 3)
