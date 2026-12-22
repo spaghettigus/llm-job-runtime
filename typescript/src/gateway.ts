@@ -309,6 +309,8 @@ export class ModelGateway {
     const { clock } = this;
     const { signal, budget } = call;
     const startMs = clock.now();
+    // False when the caller hung up in the instant between being let through and sending.
+    const sent = signal?.aborted !== true;
     const controller = new AbortController();
 
     let cut: Cut | null = null;
@@ -348,8 +350,9 @@ export class ModelGateway {
       ...exchange,
       ttfcMs,
       latencyMs: clock.now() - startMs,
-      // A 429 or a 5xx is a refusal and costs nothing. A call we hang up on may have started.
-      costUnknown: exchange.outcome !== 'ok' && (answered || cut !== null),
+      // A 429 or a 5xx is a refusal and costs nothing. A call we hang up on may have started. A
+      // connection that failed before any answer may never have arrived, so it isn't guessed at.
+      costUnknown: exchange.outcome !== 'ok' && sent && (answered || cut !== null),
     });
 
     armIdle();

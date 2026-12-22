@@ -1183,6 +1183,34 @@ describe('the cost of a call the provider never priced', () => {
     expect(await cost(() => status(400))).toEqual([['client_error', 0, null]]);
   });
 
+  it('is null when the connection failed before the provider answered', async () => {
+    const refused = (): Behavior => () => Promise.reject(new Error('ECONNREFUSED'));
+    expect(await cost(refused)).toEqual([['server_error', 0, null]]);
+  });
+
+  it('is null when the caller hung up before the call was sent', async () => {
+    // Hangs up after each number of microtasks, so that one lands between the breaker and the send.
+    const seen = new Set<boolean>();
+    for (let ticks = 0; ticks < 12; ticks += 1) {
+      const controller = new AbortController();
+      let sent = false;
+      const behavior = (): Behavior => (request) => {
+        sent = !request.signal.aborted;
+        return hang(request);
+      };
+      const result = cost(behavior, { call: { signal: controller.signal } });
+      for (let i = 0; i < ticks; i += 1) {
+        await Promise.resolve();
+      }
+      controller.abort();
+      for (const record of await result) {
+        expect(record).toEqual(['aborted', 0, sent ? 50 : null]);
+        seen.add(sent);
+      }
+    }
+    expect(seen).toEqual(new Set([true, false]));
+  });
+
   it('is null when the gateway has no estimator', async () => {
     expect(await cost(() => hang, { estimate: false })).toEqual([['idle_timeout', 0, null]]);
   });

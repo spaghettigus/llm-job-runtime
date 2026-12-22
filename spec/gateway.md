@@ -163,11 +163,13 @@ Valid `outcome` values:
 `ok`, `rate_limited`, `server_error`, `stream_truncated`, `idle_timeout`, `client_error`,
 `job_deadline`, `aborted`, `breaker_refused`.
 
-`estimatedCostMicro` is set only when a call was sent and ended before the provider said what it cost: the gateway or
-its caller cut it off, the stream was truncated, or a `200` reply was unusable. It is
-`estimateInputCostMicro(prompt)`, a guess at the input alone, because nobody knows how much output was written. It is
-`null` for a priced call, for a refusal (`429`, `5xx`, other `4xx`, `breaker_refused`), and when the gateway has no
-estimator. It never reaches the ledger, so nobody is charged for it.
+`estimatedCostMicro` is set in two cases: the gateway or its caller cut off a call that had been sent, or the provider
+answered `200` and the reply ended with no price (a truncated stream, an `error` event, an unusable body). It is
+`estimateInputCostMicro(prompt)`, a guess at the input alone, because nobody knows how much output was written.
+
+It is `null` for a priced call, for a refusal (`429`, `5xx`, other `4xx`, `breaker_refused`), for a connection that
+failed before any answer, for a call that was stopped before it was sent, and when the gateway has no estimator. It
+never reaches the ledger, so nobody is charged for it.
 
 Note: `costMicro` is serialized as an integer JSON number (or exact integer in JSON) and `breaker`
 state is NEVER a field on `call_attempt`.
