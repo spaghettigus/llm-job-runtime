@@ -9,8 +9,7 @@ It covers the unglamorous side of calling a language model, like not charging so
 halfway through the job.
 
 Clean-room illustration simplified from a production system I built solo ([RPGLMS](https://rpglms.com/engineering/)).
-AI coding agents wrote most of the code and docs, working under my rules and from plans I approved. The broken copies
-are there because a passing test doesn't prove much until it has failed once.
+The broken copies are there because a passing test doesn't prove much until it has failed once.
 
 Dillon Augustus Simmons, Ed.D.
 
