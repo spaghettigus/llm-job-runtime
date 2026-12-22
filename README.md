@@ -31,6 +31,9 @@ and against a scripted local HTTP provider in worker tests. The hammer (`python/
 connections, kills real Node worker processes mid-stream with `SIGKILL`, verifies six intentionally broken SQL
 variants fail, and checks PostgreSQL against an in-memory reference model under Hypothesis.
 
+See also [assessment-evals](https://github.com/spaghettigus/assessment-evals), which covers checking the output. The
+production system is described at [rpglms.com/engineering](https://rpglms.com/engineering/).
+
 | Part | Language | What it owns |
 |---|---|---|
 | [`sql/`](sql/functions.sql) | PostgreSQL SQL | Concurrency caps, micro-dollar credit holds and settlement, fenced claims, single-job sweep, canonical invariant query, six broken variants |
