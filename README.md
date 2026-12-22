@@ -2,34 +2,33 @@
 
 [![ci](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml/badge.svg)](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml)
 
-Take one lock out of this code and a limit of 3 jobs lets in 15 or 16. I know because the repo keeps six broken
-copies of its own SQL functions, each missing one guard, and CI fails unless the tests catch every one.
+This runs long language-model jobs. It holds each user to a limit, and it doesn't charge anyone twice because a worker
+died halfway through.
 
-It covers the unglamorous side of calling a language model, like not charging someone twice because a worker died
-halfway through the job.
+Take one lock out and a limit of 3 jobs lets in 15 or 16. I know because the repo keeps six broken copies of its own SQL
+functions, each missing one guard, and CI fails unless the tests catch every one.
 
 Clean-room illustration simplified from a production system I built solo ([RPGLMS](https://rpglms.com/engineering/)).
-The broken copies are there because a passing test doesn't prove much until it has failed once.
 
 Dillon Augustus Simmons, Ed.D.
 
 Where to start:
 
-1. [What broke with each guard removed](#guards-off-broken-on-purpose-20-consecutive-runs), and [the six broken
-   copies](sql/broken). Every [`ci` run](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml)
-   posts fresh results in its Job Summary.
+1. [What broke with each guard removed](#with-a-guard-removed), and [the six broken copies](sql/broken). Every
+   [`ci` run](https://github.com/spaghettigus/llm-job-runtime/actions/workflows/ci.yml) posts fresh results in its Job
+   Summary, which GitHub only shows if you're signed in.
 2. [The design](docs/design.md): the tables, the lock order and the four things that have to stay true.
 3. The specs for the [ledger](spec/ledger-and-dispatch.md) and the [gateway](spec/gateway.md).
 
 ```mermaid
-flowchart LR
-    R[Request] --> A["admit_job (advisory + org + wallet lock)"]
+flowchart TD
+    R[Request] --> A["admit_job<br/>check the limits, hold the credit"]
     A --> Q[(job table)]
-    Q --> C["claim_job (SKIP LOCKED + attempt token)"]
-    C --> G["ModelGateway (SSE, idle deadline, retry budget, breaker)"]
-    G --> U["record_usage (job FOR SHARE)"]
-    U --> F["finish_job (settle winning attempt once)"]
-    Q --> S["sweep_job (fail expired max-attempt job)"]
+    Q --> C["claim_job<br/>one worker takes the job"]
+    C --> G["gateway<br/>stream the model's reply"]
+    G --> U["record_usage<br/>write down what the call cost"]
+    U --> F["finish_job<br/>charge once"]
+    Q --> S["sweep_job<br/>fail a job no worker finished"]
 ```
 
 The rules that protect shared rows live in seven PostgreSQL functions, so the workers and the hammer all go through the
@@ -56,8 +55,8 @@ Providers also stall while still sending keep-alive pings, so a simple timeout n
 gets worse when two layers of code are both retrying.
 
 Here the count and the insert share one `READ COMMITTED` transaction behind a lock. Credit is held when a job is
-admitted and settled once at what the job actually cost, so every balance equals the sum of its ledger entries. Workers
-write with an attempt number, so one that finishes late can't overwrite the one that replaced it.
+admitted and settled once, from the calls that finished, so every balance equals the sum of its ledger entries.
+Workers write with an attempt number, so one that finishes late can't overwrite the one that replaced it.
 
 ## Why Each Module Exists
 
@@ -67,10 +66,11 @@ them from deadlocking. The details are in [`docs/design.md`](docs/design.md) and
 [`spec/ledger-and-dispatch.md`](spec/ledger-and-dispatch.md).
 
 **Model gateway** (`typescript/src/gateway.ts`, `sse.ts`, `budget.ts`, `breaker.ts`, `telemetry.ts`). It puts a
-streamed reply back together, keeps costs exact past 2⁵³, and drops a stream that has stopped producing content even if
-the pings keep coming. Every call in a job draws on one retry budget. The circuit breaker treats throttling
-(`open_pacing`) and outages (`open_refusing`) separately, because a throttle is worth waiting out and a broken service
-isn't. The full rules are in [`spec/gateway.md`](spec/gateway.md).
+streamed reply back together, keeps costs exact past 2⁵³, and drops a stream that has stopped producing content even
+if the pings keep coming. The calls a worker makes for a job share one retry budget. If that worker dies or gives up
+and the job is claimed again, the new claim starts a new budget, so the most a job can send is the budget times its
+claims. The circuit breaker treats throttling (`open_pacing`) and outages (`open_refusing`) separately, because a
+throttle is worth waiting out and a broken service isn't. The full rules are in [`spec/gateway.md`](spec/gateway.md).
 
 **Hammer and model test** (`python/`). A unit test on one connection can't show a race, so the hammer lines up many
 connections behind a barrier and lets them go together. It also kills workers, sends them 429 storms, and requires
@@ -79,62 +79,32 @@ small in-memory model after every step.
 
 ## Design & Tradeoffs
 
-### Guards on (20 consecutive runs)
+### With every guard in place
 
-Running `just hammer 20` runs all eight scenarios 20 times in a row (160 scenario runs in 67.3 seconds on Apple M5
-Max, PostgreSQL 16.13).
+`just hammer 20` passes all eight scenarios 20 times in a row (160 scenario runs in 67.3 seconds on an Apple M5 Max,
+PostgreSQL 16.13). What each scenario does, and how long it takes, is in [the design](docs/design.md#twenty-runs-in-a-row).
 
-| Scenario | What it tests | Passes (20 runs) | Typical time |
-|---|---|---:|---:|
-| `cap_race` | 16 concurrent connections racing solo-member (cap 3) and 8-member org (cap 4) admissions | 20 / 20 | 0.30 s |
-| `last_dollar` | Concurrent `finish_job` (usage > hold) and `admit_job` against a tight wallet | 20 / 20 | 0.40 s |
-| `late_usage` | `finish_job` racing 8 concurrent `record_usage` connections on one job | 20 / 20 | 0.36 s |
-| `worker_killed` | Real Node worker killed with `SIGKILL` mid-stream; second worker finishes and charges once | 20 / 20 | 0.75 s |
-| `late_finisher` | Expired attempt 1 tries to finish after attempt 2 claimed the job | 20 / 20 | 0.08 s |
-| `sweep_race` | Three `sweep_job` connections racing `finish_job` on an expired max-attempt job with a second active hold | 20 / 20 | 0.35 s |
-| `double_delivery` | Six parallel `record_usage` calls with one `call_id`, then six parallel `finish_job` calls | 20 / 20 | 0.14 s |
-| `throttle_storm` | Persistent 429 storm (exact budget cap) and transient 429 burst (`closed → open_pacing → half_open → closed`) | 20 / 20 | 0.74 s |
-
-### Guards off (broken on purpose, 20 consecutive runs)
+### With a guard removed
 
 Each file in `sql/broken/` is one function from `sql/functions.sql` with one guard removed. `just broken 20` checks that
 the real functions pass, installs each broken copy, requires its scenario to fail in the expected way, and puts the real
 function back (120 / 120 caught in 7.7 seconds).
 
-| Broken variant | Guard removed | Target scenario | Caught (20 runs) | Observed failure |
-|---|---|---|---:|---|
-| [`admit_no_advisory_lock.sql`](sql/broken/admit_no_advisory_lock.sql) | Member advisory lock in `admit_job` | `cap_race` | 20 / 20 | Solo cap 3 overshot (15–16 admitted) |
-| [`admit_no_org_lock.sql`](sql/broken/admit_no_org_lock.sql) | Org `FOR NO KEY UPDATE` in `admit_job` | `cap_race` | 20 / 20 | Org cap 4 overshot (7–8 admitted) |
-| [`finish_no_wallet_lock.sql`](sql/broken/finish_no_wallet_lock.sql) | Wallet `FOR UPDATE` in `finish_job` | `last_dollar` | 20 / 20 | Stale free balance trips `CHECK (held_micro <= balance_micro)` |
-| [`usage_no_job_lock.sql`](sql/broken/usage_no_job_lock.sql) | Job `FOR SHARE` in `record_usage` | `late_usage` | 20 / 20 | Usage rows land with `charged_micro IS NULL` on a succeeded job |
-| [`finish_no_attempt_check.sql`](sql/broken/finish_no_attempt_check.sql) | `attempt IS DISTINCT FROM p_attempt` in `finish_job` | `late_finisher` | 20 / 20 | Stale attempt 1 returns `ok` and overwrites attempt 2 |
-| [`sweep_no_recheck.sql`](sql/broken/sweep_no_recheck.sql) | `FOR UPDATE SKIP LOCKED` in `sweep_job` | `sweep_race` | 20 / 20 | Double hold release (`held_micro` drops below 500 or trips `CHECK >= 0`) |
+| Guard removed | What went wrong | Scenario | Caught |
+|---|---|---|---:|
+| [Member lock in `admit_job`](sql/broken/admit_no_advisory_lock.sql) | A limit of 3 let in 15–16 | `cap_race` | 20 / 20 |
+| [Organization lock in `admit_job`](sql/broken/admit_no_org_lock.sql) | A limit of 4 let in 7–8 | `cap_race` | 20 / 20 |
+| [Wallet lock in `finish_job`](sql/broken/finish_no_wallet_lock.sql) | It worked from a stale balance and hit the check that held credit can't exceed it | `last_dollar` | 20 / 20 |
+| [Job lock in `record_usage`](sql/broken/usage_no_job_lock.sql) | Calls on a finished job were neither charged nor absorbed | `late_usage` | 20 / 20 |
+| [Attempt check in `finish_job`](sql/broken/finish_no_attempt_check.sql) | Attempt 1 finished late and overwrote attempt 2 | `late_finisher` | 20 / 20 |
+| [Row lock in `sweep_job`](sql/broken/sweep_no_recheck.sql) | The same hold was released twice | `sweep_race` | 20 / 20 |
 
-### Cost of the admission lock under contention
+### Cost of the admission lock
 
-Measured with `just bench` on an Apple M5 Max (18 logical CPUs, macOS 27.0.1, PostgreSQL 16.13, Python 3.14.7),
-running 800 `admit_job` transactions per row after connection warm-up so every thread count scans the same table
-size.
-
-| Mode | Threads | Ops/sec | p50 (ms) | p95 (ms) | p99 (ms) |
-|---|---:|---:|---:|---:|---:|
-| `independent` (no shared lock) | 1 | 6,943 | 0.12 | 0.28 | 0.40 |
-| `independent` | 4 | 19,021 | 0.18 | 0.35 | 0.41 |
-| `independent` | 8 | 16,411 | 0.41 | 0.89 | 1.62 |
-| `independent` | 16 | 13,673 | 0.93 | 2.49 | 4.04 |
-| `single_member` (shared advisory + wallet lock) | 1 | 7,722 | 0.11 | 0.25 | 0.40 |
-| `single_member` | 4 | 7,580 | 0.44 | 0.85 | 2.07 |
-| `single_member` | 8 | 9,166 | 0.72 | 1.52 | 4.11 |
-| `single_member` | 16 | 8,012 | 1.63 | 3.32 | 10.32 |
-| `single_org` (shared org `FOR NO KEY UPDATE`) | 1 | 6,870 | 0.13 | 0.25 | 0.39 |
-| `single_org` | 4 | 9,883 | 0.35 | 0.75 | 1.01 |
-| `single_org` | 8 | 8,474 | 0.77 | 1.70 | 3.03 |
-| `single_org` | 16 | 8,662 | 1.50 | 4.50 | 5.59 |
-
-With 16 concurrent admissions on one member or one organization, median latency goes from 0.93 ms to 1.50–1.63 ms and
-throughput settles around 8,000–8,700 admissions per second. A model call takes seconds, so the lock is cheap. That
-said, these figures come from one Mac talking to itself. With a remote PostgreSQL, the lock is also held for the
-network round trips, so expect worse.
+With 16 admissions at once on one member or one organization, the median goes from 0.93 ms to 1.50–1.63 ms, at about
+8,000–8,700 admissions per second ([full table](docs/design.md#cost-of-the-admission-lock)). A model call takes seconds,
+so the lock is cheap. That said, these figures come from one Mac talking to itself. With a remote PostgreSQL, the lock is
+also held for the network round trips, so expect worse.
 
 ### Key tradeoffs
 
@@ -149,15 +119,20 @@ is there and records the rest as absorbed. It doesn't fail the job or let the ba
 
 ## Run the Tests Locally
 
-No API key or external network service is used. With [mise](https://mise.jdx.dev) and PostgreSQL 16 installed (or
-with `DATABASE_URL` pointing at a running PostgreSQL 16 database, or `PG_BIN` pointing at PostgreSQL binaries):
+No API key or external network service is used. You need [mise](https://mise.jdx.dev) and PostgreSQL 16, which mise
+doesn't install:
 
 ```sh
-mise install       # fetches pinned Node, pnpm, Python, uv and just from mise.toml
-just verify        # TypeScript suite + Python suite (hammer, broken variants, Hypothesis model test)
+brew install postgresql@16                            # macOS; any PostgreSQL 16 will do
+export PG_BIN="$(brew --prefix postgresql@16)/bin"    # not needed if initdb is on your PATH
+mise trust && mise install                            # fetches pinned Node, pnpm, Python, uv and just from mise.toml
+mise exec -- just verify                              # TypeScript suite + Python suite
 ```
 
-Targeted recipes:
+The tests start their own throwaway PostgreSQL. If `DATABASE_URL` is set they use that one instead, and they empty the
+tables `job`, `usage`, `wallet`, `member`, `org` and `ledger_entry` as they go. Don't point it at anything you'd miss.
+
+One part at a time (put `mise exec --` in front if mise isn't activated in your shell):
 
 ```sh
 just gateway       # pure virtual-clock gateway unit tests (no PostgreSQL needed)
@@ -183,6 +158,9 @@ chosen to differ from production.
 | Pricing and models | Scripted local HTTP provider with round token/cost fixtures | Real provider APIs, model routing, pricing schedules and plan multipliers |
 | Breaker and timeouts | Configurable round defaults (thresholds of 3, 500–1000 ms cooldowns, 5 s idle timeout) | Production-calibrated budgets, cooldowns and deadlines |
 | Queue fairness | First-in, first-out (`ORDER BY created_at, id`) | Per-organization scheduling beyond hard concurrency caps |
+
+A stream that's cut off never sends its cost, because the cost comes last. That call is logged at 0 and no usage is
+recorded for it. The user isn't charged, but the provider may still send the bill, and nothing here estimates it.
 
 The hammer runs against one local PostgreSQL. It doesn't test failover, a network split between the worker and the
 database, or workers whose clocks disagree (every lease timestamp uses PostgreSQL's clock).
