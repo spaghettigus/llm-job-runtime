@@ -37,11 +37,11 @@ connections at once, kills real Node workers mid-stream with `SIGKILL`, and chec
 
 See also [assessment-evals](https://github.com/spaghettigus/assessment-evals), which checks what the model wrote.
 
-| Part | Language | What it owns |
-|---|---|---|
-| [`sql/`](sql/functions.sql) | PostgreSQL SQL | Job limits, credit holds and settlement, claims, cleanup, [the invariant query](sql/invariants.sql), and the six broken copies |
-| [`typescript/`](typescript/README.md) | TypeScript | Database client, stream reassembly, idle deadline, retry budget, circuit breaker, call records, worker |
-| [`python/`](python/README.md) | Python | Eight hammer scenarios, the broken-copy gate, a Hypothesis model test, and a lock benchmark |
+| Part | What it owns |
+|---|---|
+| [`sql/`](sql/functions.sql) | Job limits, credit holds and settlement, claims, cleanup, [the invariant query](sql/invariants.sql), and the six broken copies |
+| [`typescript/`](typescript/README.md) | Database client, stream reassembly, idle deadline, retry budget, circuit breaker, call records, worker |
+| [`python/`](python/README.md) | Eight hammer scenarios, the broken-copy gate, a Hypothesis model test, and a lock benchmark |
 
 ## The Problem
 

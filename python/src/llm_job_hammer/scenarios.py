@@ -686,7 +686,7 @@ def _run_worker_jsonl(
 
 
 def _throttle_budget_phase(conninfo: str, worker_cli: Path) -> str | None:
-    """Persistent 429 storm proves per-job retry budget caps attempts at the exact limit."""
+    """Persistent 429 storm proves the retry budget caps attempts at the exact limit."""
     db.reset_db(conninfo)
     budget_limit = 4
     with db.connect(conninfo) as setup:

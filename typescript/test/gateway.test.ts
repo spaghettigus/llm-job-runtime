@@ -582,7 +582,7 @@ describe('time to first content', () => {
   });
 });
 
-describe('per-job retry budget', () => {
+describe('retry budget', () => {
   it('caps total attempts across calls and nested retry layers, with exponential backoff', async () => {
     const r = rig(undefined, { errorThreshold: 100 });
     const budget = r.budget({ maxAttempts: 3 });

@@ -152,7 +152,7 @@ async function readText(body: ByteSource): Promise<string> {
 }
 
 /**
- * Calls the model with streaming, an idle deadline, the job's retry budget and the circuit breaker.
+ * Calls the model with streaming, an idle deadline, the claim's retry budget and the circuit breaker.
  * Every provider attempt writes one `call_attempt` record; an attempt the breaker refuses writes a
  * `breaker_refused` record and takes nothing from the budget.
  */

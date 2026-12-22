@@ -13,7 +13,7 @@ export interface WorkerOptions {
   clock?: Clock | undefined;
   /** How long a claim or renewal keeps a job. Default 3000. */
   leaseMs?: number | undefined;
-  /** Provider attempts one job may make, across all of its calls. Default 4. */
+  /** Provider attempts one claim of a job may make, across all of its calls. Default 4. */
   maxAttemptsPerJob?: number | undefined;
   /** Optional deadline for one job attempt, counted from its claim. */
   jobTimeoutMs?: number | undefined;

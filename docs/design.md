@@ -132,7 +132,7 @@ reads the tables and checks the four statements at the top.
 | `late_finisher` | A worker finishes after its lease expired and the job was claimed again | Its write is `stale`; one result, one charge |
 | `sweep_race` | The sweep and a finishing worker reach one job together | One terminal state; the hold is released once |
 | `double_delivery` | `finish_job` and `record_usage` are each sent six times in parallel | One charge |
-| `throttle_storm` | The provider answers a burst with 429 | Attempts stay inside each job's budget; the breaker paces |
+| `throttle_storm` | The provider answers a burst with 429 | Attempts stay inside each claim's budget; the breaker paces |
 
 **Broken on purpose.** `sql/broken/` holds one replacement function per guard: no advisory lock, no organization
 lock, `finish_job` without the wallet lock, `record_usage` without the job lock, `finish_job` without the attempt
@@ -145,18 +145,19 @@ step.
 
 ### Twenty runs in a row
 
-`just hammer 20` on an Apple M5 Max with PostgreSQL 16.13: 160 scenario runs in 67.3 seconds.
+`just hammer 20` on an Apple M5 Max with PostgreSQL 16.13: all eight scenarios passed all 20 times (160 runs in 67.3
+seconds).
 
-| Scenario | What it tests | Passes (20 runs) | Typical time |
-|---|---|---:|---:|
-| `cap_race` | 16 concurrent connections racing solo-member (cap 3) and 8-member org (cap 4) admissions | 20 / 20 | 0.30 s |
-| `last_dollar` | Concurrent `finish_job` (usage > hold) and `admit_job` against a tight wallet | 20 / 20 | 0.40 s |
-| `late_usage` | `finish_job` racing 8 concurrent `record_usage` connections on one job | 20 / 20 | 0.36 s |
-| `worker_killed` | Real Node worker killed with `SIGKILL` mid-stream; second worker finishes and charges once | 20 / 20 | 0.75 s |
-| `late_finisher` | Expired attempt 1 tries to finish after attempt 2 claimed the job | 20 / 20 | 0.08 s |
-| `sweep_race` | Three `sweep_job` connections racing `finish_job` on an expired max-attempt job with a second active hold | 20 / 20 | 0.35 s |
-| `double_delivery` | Six parallel `record_usage` calls with one `call_id`, then six parallel `finish_job` calls | 20 / 20 | 0.14 s |
-| `throttle_storm` | Persistent 429 storm (exact budget cap) and transient 429 burst (`closed → open_pacing → half_open → closed`) | 20 / 20 | 0.74 s |
+| Scenario | What it tests | Typical time |
+| --- | --- | ---: |
+| `cap_race` | 16 concurrent connections racing solo-member (cap 3) and 8-member org (cap 4) admissions | 0.30 s |
+| `last_dollar` | Concurrent `finish_job` (usage > hold) and `admit_job` against a tight wallet | 0.40 s |
+| `late_usage` | `finish_job` racing 8 concurrent `record_usage` connections on one job | 0.36 s |
+| `worker_killed` | Real Node worker killed with `SIGKILL` mid-stream; second worker finishes and charges once | 0.75 s |
+| `late_finisher` | Expired attempt 1 tries to finish after attempt 2 claimed the job | 0.08 s |
+| `sweep_race` | Three `sweep_job` connections racing `finish_job` on an expired max-attempt job with a second active hold | 0.35 s |
+| `double_delivery` | Six parallel `record_usage` calls with one `call_id`, then six parallel `finish_job` calls | 0.14 s |
+| `throttle_storm` | Persistent 429 storm (exact budget cap) and transient 429 burst (`closed → open_pacing → half_open → closed`) | 0.74 s |
 
 ### Cost of the admission lock
 
