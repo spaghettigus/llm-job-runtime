@@ -149,10 +149,10 @@ Without `mise` or `just`, see [`typescript/README.md`](typescript/README.md) and
 
 Part of a set from building [RPGLMS](https://rpglms.com):
 
-- [quiz-checkup](https://github.com/spaghettigus/quiz-checkup) — try the checks in your browser
-- [assessment-evals](https://github.com/spaghettigus/assessment-evals) — how the checks work, and how often they're wrong
-- **llm-job-runtime** — running long AI jobs without losing work or money
-- [rpglms-mcp](https://github.com/spaghettigus/rpglms-mcp) — letting AI assistants draft courses, with a validation loop
+- [quiz-checkup](https://github.com/spaghettigus/quiz-checkup): try the checks in your browser
+- [assessment-evals](https://github.com/spaghettigus/assessment-evals): how the checks work, and how often they're wrong
+- **llm-job-runtime**: running long AI jobs without losing work or money
+- [rpglms-mcp](https://github.com/spaghettigus/rpglms-mcp): letting AI assistants draft courses, with a validation loop
 
 ## What's different from RPGLMS
 
