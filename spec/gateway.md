@@ -213,7 +213,7 @@ state is NEVER a field on `call_attempt`.
 - `Worker` (`src/worker.ts`) and CLI entry point (`src/worker-cli.ts`, built to `dist/worker-cli.js`;
   run `node typescript/dist/worker-cli.js --help` for the full flag list):
   - Loops claiming jobs via `RuntimeStore.claimJob(leaseMs)`. A database error while claiming is
-    reported via `onError` and retried on the next poll—never treated as an empty queue under
+    reported via `onError` and retried on the next poll, never treated as an empty queue under
     `--exit-when-idle`.
   - Runs a lease renewal timer (`Math.max(10, Math.floor(leaseMs / 3))`); if `renewLease` returns
     `stale`, aborts the active gateway call immediately.
