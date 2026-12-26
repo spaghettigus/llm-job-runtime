@@ -147,7 +147,12 @@ Without `mise` or `just`, see [`typescript/README.md`](typescript/README.md) and
 | [`typescript/`](typescript/README.md) | The worker, and the gateway that calls the model |
 | [`python/`](python/README.md) | The hammer, the random-sequence test, and the lock benchmark |
 
-See also [assessment-evals](https://github.com/spaghettigus/assessment-evals), which checks what the model wrote.
+Part of a set from building [RPGLMS](https://rpglms.com):
+
+- [quiz-checkup](https://github.com/spaghettigus/quiz-checkup) — try the checks in your browser
+- [assessment-evals](https://github.com/spaghettigus/assessment-evals) — how the checks work, and how often they're wrong
+- **llm-job-runtime** — running long AI jobs without losing work or money
+- [rpglms-mcp](https://github.com/spaghettigus/rpglms-mcp) — letting AI assistants draft courses, with a validation loop
 
 ## What's different from RPGLMS
 
